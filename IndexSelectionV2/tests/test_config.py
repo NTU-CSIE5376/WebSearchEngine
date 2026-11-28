@@ -78,6 +78,7 @@ def test_base_config_loads(base_cfg):
     ("[schedule]\nswap_freeze_days = []\n", "swap_freeze_days must not be empty"),
     ("[rank]\nwriter_dsn_env = 'ISEL_METRICDB_DSN'\n", "rank.writer_dsn_env"),
     ("[rank]\nbuild_start = '19:30'\n", "must be in order within G-1"),
+    ("[rank]\npull_start = '17:31'\n", "must be in order within G-1"),
     ("[rank]\nbuild_latest = '24:00'\n", "must be in order within G-1"),
     # A refresh cycle's golden day the rank job would never rank.
     ("[schedule]\nswap_freeze_days = [1, 15]\n", "guard.month_days must hold every"),

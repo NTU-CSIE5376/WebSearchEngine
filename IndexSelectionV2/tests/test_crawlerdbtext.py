@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pyarrow as pa
@@ -9,11 +9,24 @@ import pyarrow.parquet as pq
 import pytest
 from conftest import replace, small_cfg
 
-from isel.crawlerdbtext import CRAWLERDB_TEXT_SCHEMA, pull_crawlerdb_text
+from isel import crawlerdbtext
+from isel.crawlerdbtext import (
+    CRAWLERDB_TEXT_SCHEMA,
+    ReadWindowClosed,
+    pull_crawlerdb_text,
+    run_pull,
+)
 from isel.io import LockBusy, file_lock, open_duckdb, write_parquet_atomic
 from isel.pg import ReadOnlySession, assert_read_only_sql
 from isel.recrawl import TEXT_SCHEMA
-from isel.textindex import TextIndexError, build_lock_path, crawlerdb_text_old, latest_docs
+from isel.refresh import work_lock
+from isel.textindex import (
+    TextIndexError,
+    build_lock_path,
+    crawlerdb_text_old,
+    latest_docs,
+    read_pull_record,
+)
 from isel.urlnorm import DomainKeyer, ShardRouter, md5_number_lower
 
 SHARDS = 4
@@ -189,19 +202,20 @@ def test_a_rerun_replaces_the_dataset(cfg, tmp_path):
     small = replace(cfg, "text_index", crawlerdb_text_file_rows=1, crawlerdb_text_chunk=1)
     first = _pull(small, _everything(*LISTED), tmp_path)
     root = Path(cfg.text_index.crawlerdb_text_root)
-    before = {f.name: pq.read_table(f) for f in root.iterdir()}
+    before = {f.name: pq.read_table(f) for f in root.glob("*.parquet")}
     assert first["files"] == len(before) == 3
     again = _pull(small, _everything(*LISTED), tmp_path)
-    assert {f.name: pq.read_table(f) for f in root.iterdir()} == before
-    assert {**again, "seconds": 0, "lookup_seconds": 0} == {**first, "seconds": 0, "lookup_seconds": 0}
+    assert {f.name: pq.read_table(f) for f in root.glob("*.parquet")} == before
+    timing = dict.fromkeys(("seconds", "lookup_seconds", "started_at", "finished_at"), 0)
+    assert {**again, **timing} == {**first, **timing}
     # crawlerdb lost two of the pages: their rows go, and no older file stays.
     _pull(small, _everything(VINEGARY), tmp_path)
-    assert [f.name for f in root.iterdir()] == ["part-00000.parquet"]
+    assert sorted(f.name for f in root.iterdir()) == ["_PULL.json", "part-00000.parquet"]
     assert set(_dataset(cfg)) == {_doc_id(VINEGARY)}
     assert not list(root.parent.glob("crawlerdb_text.*"))
     # And none at all: the dataset is empty, which a build reads as no dataset.
     assert _pull(small, CrawlerDb({}), tmp_path)["files"] == 0
-    assert list(root.iterdir()) == []
+    assert [f.name for f in root.iterdir()] == ["_PULL.json"]
 
 
 def test_a_run_past_its_time_stops_and_leaves_what_it_found(cfg, tmp_path):
@@ -296,3 +310,83 @@ def test_a_lookup_that_fits_the_window_and_the_limit_is_sent(cfg, tmp_path):
     # Unlimited, the guard is left to wait as long as it must.
     assert not _pull(cfg, _everything(*LISTED), tmp_path, guarded=True,
                      now=lambda: GOLDEN_DAY)["stopped"]
+
+
+def test_the_pull_record_comes_in_with_the_rows_and_goes_out_with_them(cfg, tmp_path):
+    root = Path(cfg.text_index.crawlerdb_text_root)
+    report = _pull(cfg, _everything(*LISTED), tmp_path, now=lambda: OPEN_HOUR)
+    record = read_pull_record(root)
+    assert record == report
+    assert (record["prior_run"], record["started_at"], record["docs_found"]) == (
+        None, OPEN_HOUR.isoformat(), 3)
+
+    class Down(CrawlerDb):
+        def cursor(self):
+            raise ConnectionError("crawlerdb is down")
+
+    with pytest.raises(ConnectionError):
+        _pull(cfg, Down({}), tmp_path)
+    assert read_pull_record(root) == record
+    # Between the renames of a later pull, a build reads the old dataset and its record.
+    root.rename(crawlerdb_text_old(root))
+    assert read_pull_record(root) == record
+
+
+def test_no_lookup_starts_at_or_after_the_deadline(cfg, tmp_path):
+    _pull(cfg, _everything(*LISTED), tmp_path)
+    before, record = _dataset(cfg), read_pull_record(Path(cfg.text_index.crawlerdb_text_root))
+    db = _everything(VINEGARY)
+    with pytest.raises(ReadWindowClosed):
+        _pull(cfg, db, tmp_path, until=OPEN_HOUR, now=lambda: OPEN_HOUR)
+    assert db.executed == []
+    assert _dataset(cfg) == before
+    assert read_pull_record(Path(cfg.text_index.crawlerdb_text_root)) == record
+    # The guard's wait counts: a lookup it would hold past the deadline is not sent.
+    with pytest.raises(ReadWindowClosed):
+        _pull(cfg, db, tmp_path, guarded=True, until=GOLDEN_DAY + timedelta(hours=1),
+              now=lambda: GOLDEN_DAY)
+    assert db.executed == []
+
+
+def test_a_pull_stopped_at_its_deadline_keeps_the_older_rows_it_did_not_find(cfg, tmp_path):
+    _pull(cfg, _everything(*LISTED), tmp_path)
+    one = replace(cfg, "text_index", crawlerdb_text_chunk=1)
+    newer = _crawlerdb({url: (f"new title of {url}", None) for url in LISTED})
+    # The deadline passes right after the first lookup.
+    report = _pull(one, newer, tmp_path, until=OPEN_HOUR + timedelta(hours=1),
+                   now=lambda: OPEN_HOUR + timedelta(hours=2 if newer.executed else 0))
+    assert len(newer.executed) == 1 and report["stopped"]
+    (asked,) = newer.executed[0][1]
+    assert (report["docs_found"], report["docs_kept"]) == (1, 2)
+    rows = _dataset(cfg)
+    assert set(rows) == {_doc_id(u) for u in (CHALLENGED, EMPTY, VINEGARY)}
+    assert rows[_doc_id(asked)] == (f"new title of {asked}", None)
+    assert all(rows[_doc_id(u)] == (f"title of {u}", f"anchor of {u}")
+               for u in (CHALLENGED, EMPTY, VINEGARY) if u != asked)
+
+
+def test_run_pull_reads_the_shard_rule_under_the_work_lock_and_queries_without_it(
+        cfg, tmp_path, monkeypatch):
+    db = _everything(*LISTED)
+
+    class Probe(CrawlerDb):
+        def cursor(self):
+            # A refresh step could take the work lock while the lookups run.
+            with work_lock(cfg, exclusive=True):
+                pass
+            return db.cursor()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(crawlerdbtext, "shard_router", lambda c: _router())
+    monkeypatch.setattr(crawlerdbtext, "open_crawlerdb",
+                        lambda c: ReadOnlySession(Probe({}), timeout_s=120))
+    assert run_pull(cfg, tmp_path / "text")["docs_found"] == 3
+    with work_lock(cfg, exclusive=True), pytest.raises(LockBusy):
+        run_pull(cfg, tmp_path / "text")
+
+
+def test_a_missing_shard_rule_is_an_error_not_an_exit(cfg):
+    with pytest.raises(TextIndexError, match=r"split_hosts\.parquet is missing"):
+        crawlerdbtext.shard_router(cfg)

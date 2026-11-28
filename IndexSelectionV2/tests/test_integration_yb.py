@@ -25,6 +25,7 @@ from isel.io import write_parquet_atomic
 from isel.pg import ReadGuard, ReadOnlyViolation, open_crawlerdb
 from isel.pull import CRAWL_COLUMNS, FULL_SCHEMA, estimate_full, full_sql, pull_dims, pull_full
 from isel.recrawl import TEXT_SCHEMA
+from isel.textindex import read_pull_record
 from isel.urlnorm import DomainKeyer, ShardRouter, md5_number_lower
 
 pytestmark = pytest.mark.yugabyte
@@ -208,7 +209,8 @@ def test_crawlerdb_text_reads_the_title_and_anchor_of_the_docs_without_text(cfg,
     assert {k: report[k] for k in ("docs_wanted", "docs_found", "with_title", "with_anchor",
                                    "stopped")} == {
         "docs_wanted": 4, "docs_found": 3, "with_title": 2, "with_anchor": 2, "stopped": False}
-    timings = {"seconds": 0, "lookup_seconds": 0}
+    timings = {"seconds": 0, "lookup_seconds": 0, "started_at": 0, "finished_at": 0}
     assert {**again, **timings} == {**report, **timings}
+    assert read_pull_record(tmp_path / "crawlerdb_text") == again
     assert kept == len(stored)
     assert "Index Scan" in plan and "crawlerdb_text_" in plan and "Seq Scan" not in plan, plan

@@ -20,17 +20,27 @@ import shutil
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 from isel.config import Config
-from isel.io import TMP_SUFFIX, file_lock, open_duckdb, write_parquet_atomic
-from isel.pg import ReadOnlySession, next_allowed_start
+from isel.io import (
+    TMP_SUFFIX,
+    atomic_write_json,
+    code_version,
+    file_lock,
+    open_duckdb,
+    sql_str,
+    write_parquet_atomic,
+)
+from isel.pg import ReadOnlySession, next_allowed_start, open_crawlerdb
 from isel.pull import _table_name
 from isel.textindex import (
+    PULL_RECORD,
     TEXTLESS,
     TextIndexError,
     build_lock_path,
@@ -39,13 +49,31 @@ from isel.textindex import (
     pick_docs,
     resolve_prior,
 )
-from isel.urlnorm import ShardRouter
+from isel.urlnorm import DomainKeyer, ShardRouter
 
 log = logging.getLogger(__name__)
 
 # One row per doc that crawlerdb has a title or an anchor text for; the other one may be null.
 CRAWLERDB_TEXT_SCHEMA = pa.schema([("doc_id", pa.uint64()), ("title", pa.string()),
                                    ("anchor", pa.string())])
+
+
+class ReadWindowClosed(TextIndexError):
+    """No crawlerdb lookup fits before the pull's limit or deadline: the read windows."""
+
+
+def shard_router(cfg: Config) -> ShardRouter:
+    """The crawler's URL-to-shard rule, from `dims/split_hosts.parquet`.
+
+    Raises:
+        TextIndexError: If the file is missing (`pull-dims` writes it).
+    """
+    split = cfg.work_dir / "dims" / "split_hosts.parquet"
+    if not split.exists():
+        raise TextIndexError("dims/split_hosts.parquet is missing; run pull-dims first")
+    hosts = pq.read_table(split, columns=["host"]).column("host").to_pylist()
+    return ShardRouter(DomainKeyer(hosts, offline=cfg.routing.tldextract_offline),
+                       cfg.crawlerdb.num_shards, cfg.routing.overrides)
 
 
 def lookup_sql(cfg: Config, shard: int) -> str:
@@ -97,28 +125,50 @@ def _replace_dataset(staging: Path, root: Path) -> None:
     shutil.rmtree(old, ignore_errors=True)
 
 
+def run_pull(cfg: Config, text_root: Path, until: datetime | None = None) -> dict[str, Any]:
+    """`pull_crawlerdb_text` over a crawlerdb session of its own, closed at the end.
+
+    It holds the work lock shared only while it reads `dims/split_hosts.parquet`, which a
+    refresh step rewrites, so a refresh tick is never held up by the lookups.
+
+    Raises:
+        LockBusy: If a refresh step holds the work lock.
+    """
+    from isel.refresh import work_lock
+
+    with work_lock(cfg, exclusive=False):
+        router = shard_router(cfg)
+    session = open_crawlerdb(cfg)
+    try:
+        return pull_crawlerdb_text(cfg, session, router, text_root, until=until)
+    finally:
+        session.close()
+
+
 def pull_crawlerdb_text(cfg: Config, session: ReadOnlySession, router: ShardRouter,
-                        text_root: Path,
+                        text_root: Path, *, until: datetime | None = None,
                         clock: Callable[[], float] = time.monotonic,
                         now: Callable[[], datetime] = lambda: datetime.now(UTC),
                         ) -> dict[str, Any]:
     """Replaces the dataset under `crawlerdb_text_root` with what crawlerdb holds now.
 
     The docs asked for are the listed docs that `pick_docs` leaves without text, best list
-    rank first. After `crawlerdb_text_max_minutes` of lookups no further one starts: the docs not
-    asked yet stay out of the dataset, and the report says `stopped`.
+    rank first. After `crawlerdb_text_max_minutes` of lookups, or at `until`, no further one
+    starts, and the report says `stopped`. A stopped pull keeps the previous dataset's rows
+    of the wanted docs it found nothing for, so it never holds less than before.
 
-    With a limit, a lookup that the read guard would hold past it is not sent either: the
-    guard can wait out a closed read window for hours, all the while holding the work lock.
+    A lookup that the read guard would hold past the limit or `until` is not sent either:
+    the guard can wait out a closed read window for hours.
 
     The new files are written beside the dataset and take its place only at the end, so a
     run that fails, or stops before its first lookup, leaves the previous dataset as it
-    was. The run holds the text index build lock, so a build never reads a dataset that is
-    being replaced, and two runs never share the staging folder.
+    was. The report goes into the dataset as `PULL_RECORD`, so it always describes the
+    rows beside it. The run holds the text index build lock, so a build never reads a
+    dataset that is being replaced, and two runs never share the staging folder.
 
     Raises:
-        TextIndexError: If `crawlerdb_text_root` or the list (`prior_file`) is not set, or
-            the read windows leave no lookup within the limit.
+        TextIndexError: If `crawlerdb_text_root` or the list (`prior_file`) is not set.
+        ReadWindowClosed: If the read windows leave no lookup within the limit or `until`.
         LockBusy: If a build or another run holds the build lock.
     """
     t = cfg.text_index
@@ -129,12 +179,13 @@ def pull_crawlerdb_text(cfg: Config, session: ReadOnlySession, router: ShardRout
         raise TextIndexError("the crawlerdb lookup needs the list: set text_index.prior_file")
     root = Path(t.crawlerdb_text_root)
     with file_lock(build_lock_path(cfg)):
-        return _pull(cfg, session, router, text_root, prior_file, prior_run, root, clock, now)
+        return _pull(cfg, session, router, text_root, prior_file, prior_run, root, until,
+                     clock, now)
 
 
 def _pull(cfg: Config, session: ReadOnlySession, router: ShardRouter, text_root: Path,
-          prior_file: str, prior_run: str | None, root: Path, clock: Callable[[], float],
-          now: Callable[[], datetime]) -> dict[str, Any]:
+          prior_file: str, prior_run: str | None, root: Path, until: datetime | None,
+          clock: Callable[[], float], now: Callable[[], datetime]) -> dict[str, Any]:
     t = cfg.text_index
     old = crawlerdb_text_old(root)
     if old.exists():
@@ -146,9 +197,9 @@ def _pull(cfg: Config, session: ReadOnlySession, router: ShardRouter, text_root:
     staging = root.with_name(root.name + TMP_SUFFIX)
     shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True)
-    started = clock()
+    started, started_at = clock(), now()
     rows: list[dict[str, Any]] = []
-    files = found = titles = anchors = queries = 0
+    files = found = titles = anchors = queries = kept = 0
     stopped = False
     # A doc with two candidate shards can be in both; it gets one row.
     seen: set[int] = set()
@@ -159,6 +210,11 @@ def _pull(cfg: Config, session: ReadOnlySession, router: ShardRouter, text_root:
                              staging / f"part-{files:05d}.parquet")
         files += 1
         rows.clear()
+
+    def closed(wait_s: float, deadline: float | None) -> bool:
+        if deadline is not None and clock() + wait_s >= deadline:
+            return True
+        return until is not None and now() + timedelta(seconds=wait_s) >= until
 
     con = open_duckdb(cfg, cfg.work_dir / "text_index" / "crawlerdb_text_tmp")
     try:
@@ -175,7 +231,7 @@ def _pull(cfg: Config, session: ReadOnlySession, router: ShardRouter, text_root:
         deadline = (lookups_started + 60 * t.crawlerdb_text_max_minutes
                     if t.crawlerdb_text_max_minutes else None)
         for shard, urls in _chunks(docs, router, t.crawlerdb_text_chunk):
-            if deadline is not None and clock() + _window_wait(cfg, session, now) >= deadline:
+            if closed(_window_wait(cfg, session, now), deadline):
                 stopped = True
                 break
             queries += 1
@@ -196,16 +252,43 @@ def _pull(cfg: Config, session: ReadOnlySession, router: ShardRouter, text_root:
                 log.info("crawlerdb text: %d queries, %d of %d docs found in %.0f s",
                          queries, found, wanted, clock() - lookups_started)
         lookup_seconds = clock() - lookups_started
+        if stopped and not queries:
+            raise ReadWindowClosed("no crawlerdb lookup fits before the read windows close "
+                                   "within crawlerdb_text_max_minutes or the deadline; the "
+                                   "dataset is left as it was")
+        if rows:
+            flush()
+        if stopped and next(root.glob("*.parquet"), None) is not None:
+            kept = _keep_unfound(con, root, staging)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
     finally:
         con.close()
-    if stopped and not queries:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise TextIndexError("no crawlerdb lookup fits crawlerdb_text_max_minutes before the "
-                             "read windows close; the dataset is left as it was")
-    if rows:
-        flush()
+    report = {"crawlerdb_text_root": str(root), "prior_file": prior_file,
+              "prior_run": prior_run, "started_at": started_at.isoformat(),
+              "finished_at": now().isoformat(), "docs_wanted": int(wanted),
+              "docs_found": found, "docs_kept": kept, "with_title": titles,
+              "with_anchor": anchors, "queries": queries, "files": files,
+              "stopped": stopped, "lookup_seconds": round(lookup_seconds, 3),
+              "seconds": round(clock() - started, 3), "code_version": code_version()}
+    atomic_write_json(staging / PULL_RECORD, report)
     _replace_dataset(staging, root)
-    return {"crawlerdb_text_root": str(root), "prior_file": prior_file, "prior_run": prior_run,
-            "docs_wanted": int(wanted), "docs_found": found, "with_title": titles,
-            "with_anchor": anchors, "queries": queries, "files": files, "stopped": stopped,
-            "lookup_seconds": round(lookup_seconds, 3), "seconds": round(clock() - started, 3)}
+    return report
+
+
+def _keep_unfound(con: Any, root: Path, staging: Path) -> int:
+    """Copies the previous dataset's rows of the wanted docs this pull has no row for."""
+    found = "(SELECT NULL::UBIGINT AS doc_id WHERE false)"
+    if next(staging.glob("*.parquet"), None) is not None:
+        found = parquet_scan(str(staging / "*.parquet"))
+    query = f"""SELECT c.doc_id::UBIGINT AS doc_id, c.title::VARCHAR AS title,
+            c.anchor::VARCHAR AS anchor
+        FROM {parquet_scan(str(root / "*.parquet"))} c
+        SEMI JOIN wanted w ON c.doc_id = w.doc_id
+        ANTI JOIN {found} f ON c.doc_id = f.doc_id"""
+    (kept,) = con.execute(f"SELECT count(*) FROM ({query})").fetchone()
+    if kept:
+        con.execute(f"COPY ({query} ORDER BY c.doc_id) TO "
+                    f"{sql_str(str(staging / 'kept.parquet'))} (FORMAT parquet)")
+    return int(kept)

@@ -20,9 +20,9 @@ metric does not search this index; [the rank job](#the-rank-job) writes its rank
 | Command | Does |
 |---|---|
 | `text-index-build [--text-root DIR]` | loads the newest text of each doc, and the URL of each listed doc without text, into a new index `isel-text-<utc id>`, checks the count, merges it, blocks writes, then moves the alias `isel-text` to it in one call |
-| `text-index-crawlerdb-text [--text-root DIR]` | reads crawlerdb's title and anchor text of the listed docs without text into `crawlerdb_text_root`, for the next build; read-only on crawlerdb |
+| `text-index-crawlerdb-text [--text-root DIR]` | reads crawlerdb's title and anchor text of the listed docs without text into `crawlerdb_text_root`, with its pull record `_PULL.json`, for the next build; read-only on crawlerdb. The rank job runs it before each G-1 build; by hand it is a repair |
 | `text-index-eval --batch N` | searches each golden keyword of batch N on the alias and reports Recall@10 against its golden URLs |
-| `rank --loop \| --once \| --dry-run [--golden-day G]` | the rank job below: on G-1 builds the index from the live list; on G writes a shadow count, then G's rank rate into metricdb |
+| `rank --loop \| --once \| --dry-run [--golden-day G]` | the rank job below: on G-1 pulls crawlerdb text for the live list and builds the index from it; on G writes a shadow count, then G's rank rate into metricdb |
 
 Local engine: `OS_HEAP=3g docker compose -f deploy/compose.opensearch.yaml up -d --build`.
 
@@ -63,15 +63,25 @@ Local engine: `OS_HEAP=3g docker compose -f deploy/compose.opensearch.yaml up -d
     renames, reads it; the next run moves it back first. A rerun replaces the dataset,
     and a failed run leaves the old one. A run holds the build lock
     (`text_index/build.lock`), so it never runs beside a build or another run: the later
-    one fails with `LockBusy`. It also holds the work lock shared, as it reads
-    `dims/split_hosts.parquet`, so refresh steps wait for it.
+    one fails with `LockBusy`. It holds the work lock shared while it reads
+    `dims/split_hosts.parquet`, which a refresh step rewrites, and not during the
+    lookups, so a refresh step waits for it only that long.
+  - A run writes its report into the new dataset as `_PULL.json` before the renames, so
+    the record always describes the rows beside it: `prior_run` (the live run whose list
+    it read), `started_at`, `finished_at`, the counts and `stopped`. A build reads it
+    under the build lock and records it as `crawlerdb_text_run`. A dataset without one,
+    such as one pulled before records, belongs to no run.
   - After `crawlerdb_text_max_minutes` of lookups no new one starts; the docs not asked
     yet stay out, and the report says `stopped`. The limit starts at the first lookup,
     after the local pick of the docs. A lookup that the read guard would hold for a
     closed window past the limit is not sent either, so a run never sleeps through a
-    golden day with the work lock held. A run stopped before its first lookup fails and
-    leaves the old dataset. `host2.toml` sets 150 minutes; 0 means no limit. The report counts the docs wanted and found, those with a
-    title and with an anchor, the queries, the seconds of the lookups and of the run.
+    golden day. A caller's deadline (`until`, the rank job's `rank.build_start`) stops it
+    the same way. A run stopped before its first lookup fails with `ReadWindowClosed`
+    and leaves the old dataset. A stopped run keeps the old dataset's rows of the wanted
+    docs it found nothing for (`docs_kept`), so it never holds less than before.
+    `host2.toml` sets 150 minutes; 0 means no limit. The report counts the docs wanted
+    and found, those with a title and with an anchor, the queries, the seconds of the
+    lookups and of the run.
   - The build joins the dataset onto the docs without text and fills `title` and the
     field `anchor`. A doc with text of its own never takes crawlerdb text. A title or
     an anchor on more than `crawlerdb_text_max_docs` of these docs is dropped, each on its
@@ -157,12 +167,27 @@ golden day G, every `guard.month_days` day: Metric creates a batch on each one, 
 without a new list. The index is ready before the batch appears, so G's counts exist the
 same day.
 
-- **When.** On G-1 from `rank.build_start` (17:30 UTC) the job builds the index from the
-  recrawl text of the live list, unless the newest build already holds that list and
-  started in this window. No build starts after `rank.build_latest` (19:00): a 64M build
-  takes about 4.3 h and must end before G. Before G it reads no metricdb. From the end of
-  G's guard window (`guard.month_window`) the batch is complete; the job works on G
-  until the next G's build starts.
+- **When.** On G-1 from `rank.pull_start` (15:00 UTC) the job pulls crawlerdb text
+  (`text-index-crawlerdb-text`) unless the dataset's pull record names the live run. From
+  `rank.build_start` (17:30) it builds the index from the recrawl text of the live list,
+  unless the newest build already holds that list and started in this window. No build
+  starts after `rank.build_latest` (19:00): a 64M build takes about 4.3 h and must end
+  before G. Before G it reads no metricdb. From the end of G's guard window
+  (`guard.month_window`) the batch is complete; the job works on G until the next G's
+  `rank.pull_start`.
+- **The pull.** The dataset goes stale at every swap: the docs new on the list have no
+  rows. The 11-15 trial asked 11.5M docs in 71 minutes of lookups, and the hourly closed
+  windows add about 12 minutes an hour, so 2.5 h leaves room. A pull stops at
+  `rank.build_start` and keeps what it found. The text only adds words to docs without
+  text, so a build on an older dataset is still right, and the pull never stops it:
+  - a held work or build lock, a lost connection or the read windows defer to the next
+    tick, without an attempt, until `rank.build_start`;
+  - any other error is recorded in the record's `pull` as `failed`, without an attempt,
+    and is not tried again for the same list of G;
+  - a build on a dataset of another list records `pull` as `skipped` with the reason.
+  A swap before `rank.build_start` changes the live run, so the job pulls again. Dec 8
+  reads Dec 1's list, which the dataset already holds, so it does not pull.
+  `--golden-day` never pulls.
 - **Which index.** From G's midnight the job pins G's index: the newest build of the
   live list that started before G. The pin is a file, `work/text_index/pins/<index>.json`,
   written under the build lock after checking that the index exists. Every build keeps
@@ -245,19 +270,21 @@ same day.
   experiment under another `text_index.alias`. December 2026
   (`config/december-2026.toml`, batches on Dec 1, 8 and 15) comes through
   `deploy/compose.december-2026.yaml`, which adds the overlay to the `rank` and
-  `refresh` entrypoints. Start `rank` with it before Nov 30 17:30 UTC, the Dec 1 build:
+  `refresh` entrypoints. Start `rank` with it before Nov 30 15:00 UTC, the Dec 1 pull and build:
   `docker compose --env-file ~/isel/compose.env -f deploy/compose.compute.yaml -f
   deploy/compose.december-2026.yaml --profile rank up -d rank`. Recreate `refresh` with it
   only after the Dec 1 cycle, as DESIGN §11 says.
 - **State.** `work/rank/<G>.json` holds `pending`, `done`, `refused` or `failed`, the
-  shadow counts, the written counts and the snapshot's sha256; `<G>.snapshot.json` the
+  shadow counts, the written counts, the snapshot's sha256 and G-1's `pull` (`run`,
+  `status`, the reason or the counts); `<G>.snapshot.json` the
   snapshot; `<G>.ranked.parquet` each row's flags. Every step can run again after a
   crash and gives the same values. A G that stays `pending` keeps its pin; delete the
   pin file by hand to let a build drop the index.
 - `--dry-run` prints what a tick would do, every refusal reason, the coverage rows still
   missing, the rows not yet measured and those whose `is_indexed` disagrees with the
   list, plus both counts on G's index (its pin, or the one it would pin); it builds,
-  pins and writes nothing. `--golden-day G` runs G at any time and over a later
+  pins, pulls and writes nothing; `crawlerdb_text` says whose list the dataset holds and
+  whether a tick would pull. `--golden-day G` runs G at any time and over a later
   activation, and builds if G has no index of the live list (a missed build, by hand).
 
 ## Decision rule (written before the NanoMIRACL runs, 2026-10-23 05:40 UTC)
@@ -978,7 +1005,8 @@ Choices and limits:
     1 pair. Runbook:
     1. Deploy the code. `text-index-eval` then stops on the old index, which has no
        `anchor` field, until the rebuild. So deploy, look up and rebuild in one step.
-    2. `docker compose ... run --rm text-index text-index-crawlerdb-text`. It needs
+    2. `docker compose ... run --rm text-index text-index-crawlerdb-text`, only when the
+       rank job could not pull (its record's `pull`). It needs
        `dims/split_hosts.parquet` (`pull-dims`) and the crawlerdb DSN. `host2.toml`
        puts the dataset in `/work/text_index/crawlerdb_text`.
     3. `docker compose ... run --rm text-index text-index-build`, and check

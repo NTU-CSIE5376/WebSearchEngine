@@ -1,6 +1,6 @@
 # December 2026 golden days (config/december-2026.toml): batches on Dec 1, 8 and 15,
 # new lists only for Dec 1 and 15. Pass it after compose.compute.yaml, per service:
-#   rank:    from its first `up`, before Nov 30 17:30 UTC (the Dec 1 build):
+#   rank:    from its first `up`, before Nov 30 15:00 UTC (the Dec 1 pull, then build):
 #     docker compose --env-file ~/isel/compose.env -f deploy/compose.compute.yaml \
 #       -f deploy/compose.december-2026.yaml --profile rank up -d rank
 #   refresh: once, after the Dec 1 cycle is done and before Dec 11 12:00 UTC (DESIGN §11):
