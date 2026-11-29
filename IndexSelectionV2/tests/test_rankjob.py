@@ -292,9 +292,36 @@ def test_builds_unless_the_newest_build_is_the_live_list_from_this_window(world,
 
 
 def test_no_build_starts_after_build_latest(world):
-    out = world.tick(datetime(2026, 11, 15, 19, 1, tzinfo=UTC))
+    out = world.tick(rankjob.build_until(G, world.cfg.rank) + timedelta(minutes=1))
     assert out["decision"] == "idle" and "no build may start" in out["why"]
     assert world.builds == []
+
+
+# A 64M build takes about 4.3 h: the first one ends around 21:50.
+SECOND_BUILD = datetime(2026, 11, 15, 22, 0, tzinfo=UTC)
+AFTER_MIDNIGHT = datetime(2026, 11, 16, 3, 30, tzinfo=UTC)
+
+
+def test_a_build_that_failed_late_is_built_again_and_pinned_on_g(world):
+    world.build_error = textindex.TextIndexError("isel-text-x holds 9 docs, expected 10")
+    world.tick(BUILD)
+    assert (world.record().status, world.record().attempts) == (Status.PENDING, 1)
+    world.build_error = None
+    world.tick(SECOND_BUILD)
+    assert len(world.builds) == 1
+    # The second build ends after midnight; it started before G, so G pins it.
+    world.tick(AFTER_MIDNIGHT)
+    assert set(world.pins()) == set(world.builds)
+
+
+def test_a_swap_during_the_build_is_built_again_before_build_latest(world):
+    world.tick(BUILD)
+    world.live = LiveRun("run-1115", datetime(2026, 11, 15, 21, 0, tzinfo=UTC))
+    world.tick(SECOND_BUILD)
+    assert len(world.builds) == 2
+    world.tick(AFTER_MIDNIGHT)
+    assert set(world.pins()) == {world.builds[-1]}
+    assert world.record().index == world.builds[-1]
 
 
 def test_g_waits_for_its_guard_window_without_reading_metricdb(world):

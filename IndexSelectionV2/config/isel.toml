@@ -408,7 +408,10 @@ pull_start = "15:00"                     # G-1: crawlerdb text for the live list
                                          # from here, unless the dataset already holds it;
                                          # a pull stops at build_start (~70 min, 150 max)
 build_start = "17:30"                    # G-1: the index of the live list is built from
-build_latest = "19:00"                   # here; a 64M build takes ~4.3 h, done before G
+build_latest = "23:00"                   # here. G pins a build that started before G, and
+                                         # ranks from G's guard window end: a 64M build
+                                         # (~4.3 h) failed or of a list swapped after 17:30
+                                         # can start again until 23:00 and end by ~03:20
 poll_s = 600.0                           # seconds between ticks
 max_attempts = 3                         # failed ticks of one G before its record is `failed`
 writer_dsn_env = "ISEL_METRICDB_RANK_DSN"   # metricdb role isel_rank: UPDATE on
