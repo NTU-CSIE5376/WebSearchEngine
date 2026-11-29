@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import urllib.error
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 
 import psycopg
 import pyarrow.parquet as pq
@@ -32,6 +33,7 @@ from isel.urlnorm import canonicalize, md5_number_lower
 
 DECEMBER = BASE.parent / "december-2026.toml"
 G = date(2026, 11, 16)
+PULL = datetime(2026, 11, 15, 15, 0, tzinfo=UTC)       # G-1 at rank.pull_start
 BUILD = datetime(2026, 11, 15, 17, 30, tzinfo=UTC)     # G-1 at rank.build_start
 MEASURE = datetime(2026, 11, 16, 20, 0, tzinfo=UTC)    # G's guard.month_window ends
 LIVE = LiveRun("run-1114", datetime(2026, 11, 14, 4, 0, tzinfo=UTC))
@@ -167,6 +169,8 @@ class World:
         self.listed = set(LISTED)
         self.builds = []
         self.build_error = None
+        self.pulls = []            # the deadline of each pull
+        self.pull_error = None
         self.on_search = None      # called with the number of searches so far
         self.search_count = 0
         self.client = textindex.OpenSearch(stub.url, 5.0, 0, 0.0)
@@ -188,6 +192,19 @@ class World:
                 raise self.build_error
             self.builds.append(self.put_index(clock(), self.live and self.live.label))
 
+        def pull(until):
+            self.pulls.append(until)
+            if self.pull_error is not None:
+                raise self.pull_error
+            run = self.live and self.live.label
+            atomic_write_json(Path(self.cfg.text_index.crawlerdb_text_root)
+                              / textindex.PULL_RECORD,
+                              {"prior_run": run, "started_at": clock().isoformat(),
+                               "docs_wanted": 3, "docs_found": 2, "docs_kept": 0,
+                               "stopped": False})
+            return {"prior_run": run, "started_at": clock().isoformat(), "docs_wanted": 3,
+                    "docs_found": 2, "docs_kept": 0, "stopped": False}
+
         def search(index, kw):
             self.search_count += 1
             if self.on_search is not None:
@@ -200,7 +217,8 @@ class World:
                      search=search,
                      listed=lambda urls: {u for u in urls if u in self.listed},
                      pin=lambda index, holder: textindex.pin(self.cfg, self.client, index,
-                                                             holder))
+                                                             holder),
+                     pull=pull)
 
     def tick(self, now, golden_day=None):
         clock = Clock(now)
@@ -227,19 +245,20 @@ def world(base_cfg, tmp_path, stub):
     return World(cfg, stub)
 
 
-def test_g_is_picked_from_its_build_start_on(base_cfg):
+def test_g_is_picked_from_its_pull_start_on(base_cfg):
+    assert rankjob.work_from(G, base_cfg.rank) == PULL
     assert rankjob.build_from(G, base_cfg.rank) == BUILD
     assert rankjob.measure_from(G, base_cfg) == MEASURE
-    assert pick_golden_day(BUILD - timedelta(minutes=1), base_cfg) == date(2026, 11, 1)
-    assert pick_golden_day(BUILD, base_cfg) == G
-    assert pick_golden_day(datetime(2026, 11, 30, 17, 29, tzinfo=UTC), base_cfg) == G
+    assert pick_golden_day(PULL - timedelta(minutes=1), base_cfg) == date(2026, 11, 1)
+    assert pick_golden_day(PULL, base_cfg) == G
+    assert pick_golden_day(datetime(2026, 11, 30, 14, 59, tzinfo=UTC), base_cfg) == G
 
 
 def test_december_ranks_dec_8_without_a_refresh_cycle(base_cfg):
     cfg = load_config([BASE, DECEMBER])
     dec8 = date(2026, 12, 8)
-    assert pick_golden_day(datetime(2026, 12, 7, 17, 30, tzinfo=UTC), cfg) == dec8
-    assert pick_golden_day(datetime(2026, 12, 7, 17, 29, tzinfo=UTC), cfg) == date(2026, 12, 1)
+    assert pick_golden_day(datetime(2026, 12, 7, 15, 0, tzinfo=UTC), cfg) == dec8
+    assert pick_golden_day(datetime(2026, 12, 7, 14, 59, tzinfo=UTC), cfg) == date(2026, 12, 1)
     assert rankjob.measure_from(dec8, cfg) == datetime(2026, 12, 8, 16, tzinfo=UTC)
     assert rankjob.next_golden_day(date(2026, 12, 1), cfg) == dec8
     assert rankjob.next_golden_day(date(2026, 12, 15), cfg) == date(2027, 1, 1)
@@ -334,7 +353,7 @@ def test_g_keeps_its_index_after_the_next_build(world):
     # Built on G-1, then rebuilt from the same list after G; G still searches its own.
     first = world.put_index(BUILD + timedelta(minutes=5), LIVE.label)
     second = world.put_index(datetime(2026, 11, 20, tzinfo=UTC), LIVE.label)
-    out = world.tick(datetime(2026, 11, 30, 17, 0, tzinfo=UTC))
+    out = world.tick(datetime(2026, 11, 30, 14, 59, tzinfo=UTC))
     assert out["decision"] == "measurewrite"
     assert world.record().index == first
     assert set(world.searched()) == {first} and second != first
@@ -728,3 +747,120 @@ def test_dry_run_reports_rows_that_disagree_with_the_list(world):
     assert out["would"] == "refuse" and out["indexed_mismatch_ids"] == [6]
     assert any("disagree with the live list" in p for p in out["problems"])
     assert world.pins() == {} and world.metric.writes == 0
+
+
+# ---------------------------------------------------------------- crawlerdb text pull
+
+
+@pytest.fixture
+def pulling(world, tmp_path):
+    """The world with a crawlerdb text dataset root, as config/text_index/host2.toml sets."""
+    world.cfg = replace(world.cfg, "text_index",
+                        crawlerdb_text_root=str(tmp_path / "crawlerdb_text"))
+    return world
+
+
+def _dataset_of(w, run):
+    atomic_write_json(Path(w.cfg.text_index.crawlerdb_text_root) / textindex.PULL_RECORD,
+                      {"prior_run": run, "started_at": PULL.isoformat()})
+
+
+def test_g_minus_1_pulls_for_the_live_list_then_builds_on_time(pulling):
+    w = pulling
+    assert w.tick(PULL - timedelta(minutes=1))["golden_day"] == "2026-11-01"
+    assert w.pulls == []
+    w.metric.reads = 0     # that tick read 11-01's batch
+    out = w.tick(PULL)
+    assert out["decision"] == "pull" and w.pulls == [BUILD]
+    record = w.record()
+    assert record.pull["run"] == LIVE.label and record.pull["status"] == "done"
+    assert record.pull["docs_found"] == 2 and record.attempts == 0
+    # Pulled: the job waits for the build time, then builds once; no metricdb read.
+    out = w.tick(PULL + timedelta(minutes=10))
+    assert out["decision"] == "idle" and "builds from" in out["why"]
+    w.tick(BUILD)
+    assert len(w.builds) == 1 and len(w.pulls) == 1 and w.metric.reads == 0
+
+
+@pytest.mark.parametrize("dataset_run, pulls", [
+    (LIVE.label, 0),     # pulled for the live list already (Dec 8 reads Dec 1's list)
+    ("run-1030", 1),     # the list before the swap
+    (None, 1),           # no pull record: a dataset pulled by hand before records
+])
+def test_pulls_unless_the_dataset_holds_the_live_list(pulling, dataset_run, pulls):
+    if dataset_run is not None:
+        _dataset_of(pulling, dataset_run)
+    pulling.tick(PULL + timedelta(minutes=5))
+    assert len(pulling.pulls) == pulls
+
+
+def test_no_pull_without_a_dataset_root(world):
+    world.tick(PULL)
+    assert world.pulls == [] and world.record().pull is None
+
+
+def test_a_failed_pull_uses_no_attempt_and_never_stops_the_build(pulling):
+    w = pulling
+    w.pull_error = textindex.TextIndexError("dims/split_hosts.parquet is missing")
+    w.tick(PULL)
+    record = w.record()
+    assert record.status is Status.PENDING and record.attempts == 0
+    assert record.pull["status"] == "failed" and "split_hosts" in record.pull["reason"]
+    # Not tried again for the same list; the build runs on the dataset it has.
+    w.tick(PULL + timedelta(minutes=10))
+    assert len(w.pulls) == 1
+    w.tick(BUILD)
+    assert len(w.builds) == 1 and w.record().pull["status"] == "failed"
+
+
+@pytest.mark.parametrize("outage", [
+    LockBusy("refresh holds the work dir lock"),
+    pytest.param("window", id="read-window-closed"),
+])
+def test_a_pull_that_cannot_run_defers_until_the_build(pulling, outage):
+    from isel.crawlerdbtext import ReadWindowClosed
+
+    w = pulling
+    w.pull_error = ReadWindowClosed("no lookup fits") if outage == "window" else outage
+    for n in range(w.cfg.rank.max_attempts + 1):
+        out = w.tick(PULL + timedelta(minutes=10 * n))
+        assert out["decision"] == "idle" and out["why"].startswith("deferred")
+    assert w.record().attempts == 0 and w.record().pull is None
+    # At the build time the job builds on the older dataset and says so.
+    w.tick(BUILD)
+    record = w.record()
+    assert len(w.builds) == 1
+    assert record.pull["status"] == "skipped" and record.pull["run"] == LIVE.label
+    assert "deferred" in record.pull["reason"] and record.pull["dataset_run"] is None
+
+
+def test_a_swap_after_the_pull_pulls_the_new_list_before_the_build(pulling):
+    w = pulling
+    w.tick(PULL)
+    w.live = LiveRun("run-1115", datetime(2026, 11, 15, 15, 30, tzinfo=UTC))
+    w.tick(PULL + timedelta(minutes=40))
+    assert len(w.pulls) == 2 and w.record().pull["run"] == "run-1115"
+    w.tick(BUILD)
+    assert len(w.builds) == 1 and len(w.pulls) == 2
+
+
+def test_a_named_golden_day_builds_without_pulling(pulling):
+    pulling.tick(datetime(2026, 11, 20, tzinfo=UTC), golden_day=G)
+    assert pulling.pulls == [] and len(pulling.builds) == 1
+
+
+def test_dry_run_reports_the_pull_without_pulling(pulling):
+    _dataset_of(pulling, "run-1030")
+    out = dry_run(pulling.cfg, pulling.ports(Clock(PULL)), Clock(PULL))
+    assert out["would"] == "pull"
+    assert out["crawlerdb_text"] == {"dataset_run": "run-1030", "pull_due": True, "pull": None}
+    assert pulling.pulls == []
+
+
+def test_a_record_with_a_pull_round_trips_and_an_older_one_loads(pulling):
+    pulling.tick(PULL)
+    record = pulling.record()
+    assert record.pull and RankRecord.from_json(record.to_json()) == record
+    old = record.to_json()
+    del old["pull"]
+    assert RankRecord.from_json(old).pull is None

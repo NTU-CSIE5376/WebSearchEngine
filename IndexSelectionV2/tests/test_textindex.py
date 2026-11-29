@@ -12,11 +12,12 @@ from conftest import ROOT, replace, small_cfg
 from opensearch_fakes import OpenSearchStub
 
 from isel.golden import GOLDEN_SCHEMA, golden_path
-from isel.io import LockBusy, write_parquet_atomic
+from isel.io import LockBusy, atomic_write_json, read_json, write_parquet_atomic
 from isel.recrawl import TEXT_SCHEMA
 from isel.textindex import (
     DOC_FIELDS,
     PRIOR_FIELD,
+    PULL_RECORD,
     OpenSearch,
     TextIndexError,
     build,
@@ -463,14 +464,22 @@ def test_build_indexes_the_crawlerdb_text_and_counts_its_docs(cfg, stub, tmp_pat
     # A root without files is the same as no root.
     empty = build(cfg, _client(stub), root, datetime(2026, 10, 23, 1, tzinfo=UTC))
     bare = stub.indices[empty["index"]]["docs"]
-    assert empty["crawlerdb_text_docs"] == 0
+    assert empty["crawlerdb_text_docs"] == 0 and empty["crawlerdb_text_run"] is None
     assert bare["5"] == {"doc_id": 5, "url": "https://list.example/5",
                          "url_words": "https://list.example/5", PRIOR_FIELD: 1e9 / 4}
 
     _crawlerdb_text(tmp_path / "crawlerdb" / "part-00000.parquet", [
         (1, "crawlerdb title", "crawlerdb anchor"), (2, "Horoscope: Leo", "leo today"),
         (5, None, "tart")])
+    atomic_write_json(tmp_path / "crawlerdb" / PULL_RECORD,
+                      {"prior_run": "run-1022", "started_at": "2026-10-22T15:00:00+00:00",
+                       "docs_found": 3})
     out = build(cfg, _client(stub), root, datetime(2026, 10, 23, 2, tzinfo=UTC))
+    # The build names the pull it read, in its report and its record.
+    assert out["crawlerdb_text_run"] == {"prior_run": "run-1022",
+                                         "started_at": "2026-10-22T15:00:00+00:00"}
+    assert read_json(cfg.work_dir / "text_index" / "build" / f"{out['index']}.json"
+                     )["crawlerdb_text_run"] == out["crawlerdb_text_run"]
     assert (out["docs"], out["rows"], out["challenge_docs"], out["fallback_docs"],
             out["docs_off_list"], out["crawlerdb_text_docs"]) == (6, 6, 1, 3, 0, 2)
     docs = stub.indices[out["index"]]["docs"]

@@ -13,7 +13,10 @@ Data shape:
   the job first saw them measured and consistent.
 
 G is every `guard.month_days` day: a batch day, which may or may not get a new list.
-On G-1 from `rank.build_start` the job builds the text index of the live list, so the
+On G-1 from `rank.pull_start` the job pulls crawlerdb's title and anchor text of the live
+list's docs without text (`isel.crawlerdbtext`), unless the dataset's pull record already
+names the live run; a pull that fails or cannot run before `rank.build_start` never stops
+the build. From `rank.build_start` it builds the text index of the live list, so the
 index is ready when the batch appears. From G on it pins G's index: the newest build
 of the live list that started before G. The pin is a file under `text_index/pins`
 that every build keeps, so a rebuild for the next G leaves the index; it goes when G
@@ -73,6 +76,9 @@ RANK_DIR = "rank"   # under work_dir: `lock`, `<G>.json`, `<G>.snapshot.json`, `
 # A golden day number recurs within 62 days (see isel.schedule).
 _MAX_GAP_DAYS = 62
 _REASON_CHARS = 500
+# The pull report's fields a record keeps (`crawlerdbtext.pull_crawlerdb_text`).
+_PULL_FIELDS = ("started_at", "finished_at", "docs_wanted", "docs_found", "docs_kept",
+                "stopped")
 
 Clock = Callable[[], datetime]
 
@@ -161,6 +167,8 @@ class RankRecord:
     # ranked_rate}: every URL, before Metric measures
     shadow: dict[str, Any] = field(default_factory=dict)
     snapshot_sha256: str | None = None
+    # G-1's crawlerdb text pull: {run, status: done|failed|skipped, reason or the counts}
+    pull: dict[str, Any] | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {"golden_day": self.golden_day.isoformat(), "status": self.status.value,
@@ -170,7 +178,8 @@ class RankRecord:
                 "written_at": self.written_at and self.written_at.isoformat(),
                 "tags": self.tags,
                 "shadow_at": self.shadow_at and self.shadow_at.isoformat(),
-                "shadow": self.shadow, "snapshot_sha256": self.snapshot_sha256}
+                "shadow": self.shadow, "snapshot_sha256": self.snapshot_sha256,
+                "pull": self.pull}
 
     @classmethod
     def from_json(cls, d: Mapping[str, Any]) -> RankRecord:
@@ -180,7 +189,8 @@ class RankRecord:
         return cls(date.fromisoformat(d["golden_day"]), Status(d["status"]), d.get("reason"),
                    int(d.get("attempts", 0)), d.get("batch_id"), d.get("live_run"),
                    d.get("index"), at("measured_at"), at("written_at"), d.get("tags") or {},
-                   at("shadow_at"), d.get("shadow") or {}, d.get("snapshot_sha256"))
+                   at("shadow_at"), d.get("shadow") or {}, d.get("snapshot_sha256"),
+                   d.get("pull"))
 
 
 # ---------------------------------------------------------------- counting
@@ -369,6 +379,8 @@ class Ports:
     listed: Callable[[Sequence[str]], set[str]]      # URLs the live list holds
     # (physical index, holder) -> False if the index is gone; see `textindex.pin`
     pin: Callable[[str, dict[str, Any]], bool]
+    # deadline -> the pull's report; see `crawlerdbtext.run_pull`
+    pull: Callable[[datetime], dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -382,6 +394,7 @@ class Evidence:
     pin: str | None = None                   # G's pinned index, if G has one
     listed: frozenset[str] | None = None     # the rows' lookup URLs on the live list
     snapshot: Snapshot | None = None         # saved by an earlier tick of G
+    text_run: str | None = None              # the live run the crawlerdb text was pulled for
 
 
 def _midnight(day: date) -> datetime:
@@ -392,8 +405,13 @@ def _day_at(day: date, hhmm: str) -> datetime:
     return _midnight(day) + timedelta(minutes=hhmm_minutes(hhmm))
 
 
+def work_from(golden_day: date, r: RankCfg) -> datetime:
+    """G-1 at `rank.pull_start`: the job works on G from here on."""
+    return _day_at(golden_day - timedelta(days=1), r.pull_start)
+
+
 def build_from(golden_day: date, r: RankCfg) -> datetime:
-    """G-1 at `rank.build_start`: the job works on G from here on."""
+    """G-1 at `rank.build_start`: the first time a build of G may start; pulls end here."""
     return _day_at(golden_day - timedelta(days=1), r.build_start)
 
 
@@ -440,9 +458,9 @@ def pin_of(cfg: Config, golden_day: date) -> str | None:
 def observe(cfg: Config, golden_day: date, ports: Ports, *, metric: bool = True) -> Evidence:
     """What the job sees for G; with `metric` False it reads no metricdb (before G)."""
     live, builds = ports.live_run(), tuple(ports.builds())
-    pin = pin_of(cfg, golden_day)
+    pin, text_run = pin_of(cfg, golden_day), pulled_run(cfg)
     if not metric:
-        return Evidence(None, (), {}, live, builds, pin)
+        return Evidence(None, (), {}, live, builds, pin, text_run=text_run)
     batch = ports.metric.batch_before(_midnight(golden_day + timedelta(days=1)))
     rows = tuple(ports.metric.batch_rows(batch.id)) if batch else ()
     last = _last_day(golden_day, cfg)
@@ -451,7 +469,31 @@ def observe(cfg: Config, golden_day: date, ports: Ports, *, metric: bool = True)
                 for tag in cfg.golden.tags for team in _team_names(cfg.rank)}
     listed = frozenset(ports.listed(_lookup_spellings(rows))) if rows else frozenset()
     return Evidence(batch, rows, coverage, live, builds, pin, listed,
-                    read_snapshot(cfg, golden_day))
+                    read_snapshot(cfg, golden_day), text_run)
+
+
+def pulls(cfg: Config) -> bool:
+    """The job pulls crawlerdb text before G's build: a dataset root is set."""
+    return bool(cfg.text_index.crawlerdb_text_root)
+
+
+def pulled_run(cfg: Config) -> str | None:
+    """The live run the crawlerdb text dataset was pulled for; None without a record."""
+    from isel.textindex import read_pull_record
+
+    if not pulls(cfg):
+        return None
+    record = read_pull_record(Path(cfg.text_index.crawlerdb_text_root))
+    return record and record.get("prior_run")
+
+
+def pull_due(cfg: Config, record: RankRecord, ev: Evidence) -> bool:
+    """The dataset is not the live list's, and G's record has not pulled for that list.
+
+    A pull that failed for the live run is not tried again for the same G.
+    """
+    return (pulls(cfg) and ev.live is not None and ev.text_run != ev.live.label
+            and (record.pull or {}).get("run") != ev.live.label)
 
 
 # ---------------------------------------------------------------- plan
@@ -465,6 +507,11 @@ class Idle:
 @dataclass(frozen=True)
 class Refuse:
     reason: str
+
+
+@dataclass(frozen=True)
+class Pull:
+    pass
 
 
 @dataclass(frozen=True)
@@ -487,16 +534,16 @@ class MeasureWrite:
     pass
 
 
-Decision = Idle | Refuse | Build | Pin | Shadow | MeasureWrite
+Decision = Idle | Refuse | Pull | Build | Pin | Shadow | MeasureWrite
 
 
 def pick_golden_day(now: datetime, cfg: Config) -> date:
-    """The golden day the job works on at `now`: the latest one whose build has begun."""
+    """The golden day the job works on at `now`: the latest one whose pull time has come."""
     now = utc(now)
     first = now.date() - timedelta(days=_MAX_GAP_DAYS)
     picked = None
     for g in golden_days(first, cfg.guard.month_days):
-        if build_from(g, cfg.rank) > now:
+        if work_from(g, cfg.rank) > now:
             break
         picked = g
     assert picked is not None, "the search starts more than one gap before now"
@@ -504,12 +551,12 @@ def pick_golden_day(now: datetime, cfg: Config) -> date:
 
 
 def waiting(cfg: Config, now: datetime, record: RankRecord, scheduled: bool) -> Idle | None:
-    """Idle if the record is final, or if a scheduled tick comes before G's build."""
+    """Idle if the record is final, or if a scheduled tick comes before G's pull time."""
     if record.status in TERMINAL:
         return Idle(f"the record of {record.golden_day} is {record.status}")
-    start = build_from(record.golden_day, cfg.rank)
+    start = work_from(record.golden_day, cfg.rank)
     if scheduled and utc(now) < start:
-        return Idle(f"builds from {start.isoformat()}")
+        return Idle(f"works from {start.isoformat()}")
     return None
 
 
@@ -655,8 +702,9 @@ def plan(cfg: Config, now: datetime, record: RankRecord, ev: Evidence, *,
          scheduled: bool) -> Decision:
     """The next step for `record`.
 
-    A scheduled tick builds on G-1 between `rank.build_start` and `rank.build_latest`
-    unless the newest build already holds the live list from that window. From G's
+    A scheduled tick pulls crawlerdb text on G-1 before `rank.build_start` while
+    `pull_due`, then builds between `rank.build_start` and `rank.build_latest` unless the
+    newest build already holds the live list from that window. From G's
     midnight it pins G's index and waits for `measure_from`. From there it refuses,
     writes the shadow counts once, and waits until Metric has measured every row of
     the batch. Once Metric has measured, the rows, the coverage rows, the live list and
@@ -676,6 +724,10 @@ def plan(cfg: Config, now: datetime, record: RankRecord, ev: Evidence, *,
                         f"{measure_from(g, cfg).isoformat()}")
         if now > build_until(g, cfg.rank):
             return Idle(f"no build may start after {build_until(g, cfg.rank).isoformat()}")
+        if now < build_from(g, cfg.rank):
+            if pull_due(cfg, record, ev):
+                return Pull()
+            return Idle(f"builds from {build_from(g, cfg.rank).isoformat()}")
         return Build()
     pin = pinned(ev)
     if ev.pin is not None and pin is None:
@@ -840,18 +892,50 @@ def transient(exc: BaseException) -> bool:
     """True for an outage a later tick may get past; it must not use up an attempt.
 
     A dropped or unreachable database server, an OpenSearch node that did not answer,
-    a manual `text-index-build` that holds the build lock, and a pinned index that
-    answered 404: the plan then waits for it instead of searching another.
+    a manual `text-index-build` or pull that holds the build lock, a refresh step that
+    holds the work lock, crawlerdb read windows that leave a pull no lookup, and a pinned
+    index that answered 404: the plan then waits for it instead of searching another.
     """
+    from isel.crawlerdbtext import ReadWindowClosed
     from isel.pg import connection_lost
     from isel.textindex import TextIndexError
 
-    if isinstance(exc, LockBusy | PinMissing) or connection_lost(exc):
+    if isinstance(exc, LockBusy | PinMissing | ReadWindowClosed) or connection_lost(exc):
         return True
     # An HTTP reply carries a status; urllib's HTTPError is an OSError too, and a
     # reply a retry repeats (400, 403, 500) must use up attempts.
     return (isinstance(exc, TextIndexError) and exc.status is None
             and isinstance(exc.__cause__, OSError | http.client.HTTPException))
+
+
+def _pull(cfg: Config, record: RankRecord, ev: Evidence, ports: Ports) -> RankRecord:
+    """Runs G's pull; an error other than an outage is recorded, never an attempt.
+
+    The text only adds words to docs without text: a build on an older dataset is still
+    right, so a failed pull must not cost G its rank.
+    """
+    assert ev.live is not None, "plan pulls only with a live run"
+    try:
+        report = ports.pull(build_from(record.golden_day, cfg.rank))
+    except Exception as exc:
+        if transient(exc):
+            raise
+        log.exception("crawlerdb text pull of %s failed; the build uses the dataset it has",
+                      record.golden_day)
+        return replace(record, pull={"run": ev.live.label, "status": "failed",
+                                     "reason": _reason(exc)})
+    return replace(record, pull={"run": report.get("prior_run"), "status": "done",
+                                 **{k: report.get(k) for k in _PULL_FIELDS}})
+
+
+def _note_skipped(cfg: Config, record: RankRecord, ev: Evidence) -> RankRecord:
+    """Marks a build on a dataset of another list when no pull of the live list ran."""
+    if not pull_due(cfg, record, ev):
+        return record
+    assert ev.live is not None, "pull_due needs a live run"
+    return replace(record, pull={"run": ev.live.label, "status": "skipped",
+                                 "reason": record.reason or "no pull ran before the build",
+                                 "dataset_run": ev.text_run})
 
 
 def _seen(record: RankRecord, ev: Evidence) -> RankRecord:
@@ -870,7 +954,12 @@ def _step(cfg: Config, now: datetime, record: RankRecord, ports: Ports, clock: C
     while True:
         record = _seen(record, ev)
         decision = plan(cfg, now, record, ev, scheduled=scheduled)
+        if isinstance(decision, Pull):
+            # The next tick plans again with its own clock: a pull takes about an hour.
+            return decision, _pull(cfg, record, ev, ports)
         if isinstance(decision, Build):
+            if scheduled:
+                record = _note_skipped(cfg, record, ev)
             if built:
                 raise RankError("the build left no index of the live run's list")
             ports.build()
@@ -936,7 +1025,8 @@ def tick(cfg: Config, ports: Ports, clock: Clock = utcnow,
     except LockBusy:
         return {"golden_day": g.isoformat(), "decision": "idle",
                 "why": "another rank tick holds the lock"}
-    return {"golden_day": g.isoformat(), "build_from": build_from(g, cfg.rank).isoformat(),
+    return {"golden_day": g.isoformat(), "work_from": work_from(g, cfg.rank).isoformat(),
+            "build_from": build_from(g, cfg.rank).isoformat(),
             "measure_from": measure_from(g, cfg).isoformat(),
             "decision": type(decision).__name__.lower(),
             **({"why": decision.why} if isinstance(decision, Idle) else {}),
@@ -947,7 +1037,7 @@ def dry_run(cfg: Config, ports: Ports, clock: Clock = utcnow,
             golden_day: date | None = None) -> dict[str, Any]:
     """What a tick would decide, and the counts on G's pinned index; writes nothing.
 
-    It neither builds, pins nor writes a file or a row. Refusal reasons, the live
+    It neither pulls, builds, pins nor writes a file or a row. Refusal reasons, the live
     run's activation, count mismatches and rows that disagree with the list included,
     come back as `problems`. With rows and an index (G's pin, or the one it would pin)
     it also counts: `measured` with Metric's `is_indexed`, `shadow` with selectdb's list.
@@ -975,6 +1065,8 @@ def dry_run(cfg: Config, ports: Ports, clock: Clock = utcnow,
         "batch_id": ev.batch and ev.batch.id, "live_run": ev.live and ev.live.label,
         "pinned": ev.pin, "index": pin and pin.index,
         "index_fresh": fresh(ev, build_from(g, cfg.rank)),
+        "crawlerdb_text": {"dataset_run": ev.text_run, "pull_due": pull_due(cfg, record, ev),
+                           "pull": record.pull},
     }
     if ev.rows and pin is not None:
         search, tags = _search_on(ports, pin.index), batch_tags(cfg, ev)
@@ -1126,6 +1218,7 @@ def read_listed(cfg: Config, urls: Sequence[str]) -> set[str]:
 @contextmanager
 def real_ports(cfg: Config) -> Iterator[Ports]:
     from isel import textindex
+    from isel.crawlerdbtext import run_pull
 
     t = cfg.text_index
     client = textindex.OpenSearch(t.url, t.timeout_s, t.retries, t.backoff_s)
@@ -1136,6 +1229,7 @@ def real_ports(cfg: Config) -> Iterator[Ports]:
                     build=lambda: textindex.build(cfg, client, Path(cfg.recrawl.text_root)),
                     search=lambda index, kw: textindex.search(client, t, kw, index)[0],
                     listed=lambda urls: read_listed(cfg, urls),
-                    pin=lambda index, holder: textindex.pin(cfg, client, index, holder))
+                    pin=lambda index, holder: textindex.pin(cfg, client, index, holder),
+                    pull=lambda until: run_pull(cfg, Path(cfg.recrawl.text_root), until))
     finally:
         metric.close()

@@ -208,6 +208,7 @@ class RefreshCfg:
 class RankCfg:
     """`isel rank`: the index built on G-1 evening, G's rank rate on G (`guard.month_days`)."""
 
+    pull_start: str
     build_start: str
     build_latest: str
     poll_s: float
@@ -704,8 +705,10 @@ def _validate_refresh(cfg: Config, need: Any) -> None:
 
 def _validate_rank(cfg: Config, need: Any) -> None:
     r = cfg.rank
-    need(hhmm_minutes(r.build_start) <= hhmm_minutes(r.build_latest) < 24 * 60,
-         "rank.build_start and rank.build_latest must be in order within G-1")
+    need(hhmm_minutes(r.pull_start) <= hhmm_minutes(r.build_start)
+         <= hhmm_minutes(r.build_latest) < 24 * 60,
+         "rank.pull_start, rank.build_start and rank.build_latest must be in order "
+         "within G-1")
     # The job ranks every batch day; a refresh cycle's golden day is one of them.
     need(set(cfg.schedule.swap_freeze_days) <= set(cfg.guard.month_days),
          "guard.month_days must hold every schedule.swap_freeze_days day")

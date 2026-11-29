@@ -209,6 +209,8 @@ def parquet_scan(glob: str) -> str:
 # The docs whose document has no title, description or body, in the tables of `pick_docs`.
 # Only these take crawlerdb text.
 TEXTLESS = "SELECT doc_id FROM winner WHERE NOT win.text UNION ALL SELECT doc_id FROM url_only"
+# Written by each crawlerdb text pull into its dataset (`isel.crawlerdbtext`).
+PULL_RECORD = "_PULL.json"
 
 
 def pick_docs(con: duckdb.DuckDBPyConnection, text_root: Path, prior_file: str = "",
@@ -286,6 +288,15 @@ def crawlerdb_text_dir(root: Path) -> Path:
     """The crawlerdb text dataset: `root`, or the old one if a pull died between renames."""
     old = crawlerdb_text_old(root)
     return old if not root.exists() and old.exists() else root
+
+
+def read_pull_record(root: Path) -> dict[str, Any] | None:
+    """The pull record (`PULL_RECORD`) of the dataset under `root`; None without one.
+
+    A pull writes it into the dataset before the dataset takes its place, so it always
+    describes the rows beside it: the live run whose list it read and when it started.
+    """
+    return read_json(crawlerdb_text_dir(root) / PULL_RECORD)
 
 
 def _take_crawlerdb_text(con: duckdb.DuckDBPyConnection, root: Path | None,
@@ -618,6 +629,9 @@ def build(cfg: Config, client: OpenSearch, text_root: Path,
     started = time.monotonic()
     prior_file, prior_run = resolve_prior(cfg)
     with file_lock(build_lock_path(cfg)):
+        # Read under the lock a pull holds while it replaces the dataset: the same rows.
+        pull = (read_pull_record(Path(t.crawlerdb_text_root))
+                if t.crawlerdb_text_root else None)
         con = open_duckdb(cfg, cfg.work_dir / "text_index" / "tmp")
         try:
             texts, challenges, url_only, off_list, crawlerdb_texts, batches = latest_docs(
@@ -695,6 +709,8 @@ def build(cfg: Config, client: OpenSearch, text_root: Path,
             "prior_docs": rows if prior_file else 0, "fallback_docs": url_only,
             "challenge_docs": challenges, "docs_off_list": off_list,
             "crawlerdb_text_docs": crawlerdb_texts,
+            "crawlerdb_text_run": pull and {"prior_run": pull.get("prior_run"),
+                                            "started_at": pull.get("started_at")},
             "settings_sha256": sha256(spec_bytes).hexdigest(), "config_sha256": cfg.sha256(),
             "code_version": code_version(),
         }

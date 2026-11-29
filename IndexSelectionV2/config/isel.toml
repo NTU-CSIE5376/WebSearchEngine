@@ -404,6 +404,9 @@ crawlerdb_text_max_minutes = 0.0         # stop the lookup after this long and k
 [rank]                                   # `isel rank --loop`: the rank rate of each
                                          # guard.month_days batch G, written into G's
                                          # coverage rows; docs/TEXT_INDEX.md
+pull_start = "15:00"                     # G-1: crawlerdb text for the live list is pulled
+                                         # from here, unless the dataset already holds it;
+                                         # a pull stops at build_start (~70 min, 150 max)
 build_start = "17:30"                    # G-1: the index of the live list is built from
 build_latest = "19:00"                   # here; a 64M build takes ~4.3 h, done before G
 poll_s = 600.0                           # seconds between ticks

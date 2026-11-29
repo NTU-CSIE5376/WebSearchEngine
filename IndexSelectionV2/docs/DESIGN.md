@@ -500,12 +500,13 @@ such as `<G>.failed.json` stays as a record.
 observes and runs a step. Every command that reads or writes what refresh rebuilds, or
 uses `duckdb_tmp`, holds it shared: `pull-*`, `derive-*`, `validate-routing`,
 `build-dataset`, `backtest`, `train`, `forward-eval`, `select-sample`, `score-full`,
-`select-full`, `migrate-selectdb`, `publish`, `swap`, `rollback`, `recrawl-sync` and
-`text-index-crawlerdb-text`, which reads `dims/split_hosts.parquet`.
+`select-full`, `migrate-selectdb`, `publish`, `swap`, `rollback` and `recrawl-sync`.
 These commands still run beside each other. Beside a refresh step they exit with code 3,
 and refresh skips its ticks while they run. `check-config`, `report`, `verify-live`,
 `validate-manifest`, the recrawl loops, `text-index-build` and `text-index-eval` never
-take the lock.
+take the lock. `text-index-crawlerdb-text`, by hand or in the rank job, holds it shared
+only while it reads `dims/split_hosts.parquet`, not during its crawlerdb lookups; beside
+a refresh step it fails with `LockBusy`.
 
 **Roll back by hand.**
 
