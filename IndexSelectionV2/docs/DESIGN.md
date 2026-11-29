@@ -417,13 +417,23 @@ Each G owns one cycle (`isel/schedule.py`, `[refresh]` in the config):
 
 | Time (UTC) | What happens |
 |---|---|
-| `start_at` = G−2, 02:15 | clear the old export; pull golden and dims; export crawlerdb |
-| until `swap_by` = G 11:00 | derive the sample and positives, train, score, select; publish; swap |
+| `start_at` = G−4, 02:15 | clear the old export; pull golden and dims; export crawlerdb |
+| until `swap_by` = G−1 14:30 | derive the sample and positives, train, score, select; publish; swap |
 | after the swap | verify; `recrawl-sync`, which starts only with 2 h left before the 11:30 freeze or after the freeze ends; delete every selection run but live and prev |
-| `ends_at` = the next G−2, 02:15 | the next cycle starts |
+| `ends_at` = the next G−4, 02:15 | the next cycle starts |
 
 The steps after the swap run even after `swap_by`. The live run belongs to the cycle
 when its `model_runs.cutoff_datetime` is at or after `start_at`.
+
+- **Why G−4.** The recrawl learns the new docs only at `recrawl-sync`, after the swap.
+  On 11-29 the export took 8.1 h and the score about 9 h, so a G−2 start swapped
+  about G−2 22:00 and gave the new docs about 19 h of recrawl before the G−1 build.
+  On the 11-02 list, 12.6 % of the docs had text after 19 h and 60.7 % after 67 h,
+  which G−4 gives. No golden batch falls in the two extra days.
+- **Why G−1 14:30.** `swap_by` is G−1 `rank.pull_start` minus `refresh.swap_margin_min`
+  (`schedule.swap_by_minutes`). The rank job pins an index of the live list built
+  before G, so a list that goes live after the G−1 build has no index of G and the job
+  refuses G. A cycle that misses `swap_by` ends `skipped_late` and keeps the old list.
 
 - **No progress file.** Before each step, `refresh` reads the evidence: the stamps in
   `_meta.json`, `meta.json` and `_MANIFEST.json`, and the `model_runs` rows. A killed

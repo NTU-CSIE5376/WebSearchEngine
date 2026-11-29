@@ -115,7 +115,9 @@ def evidence_through(step: StepName | None, **over) -> Evidence:
 @pytest.mark.parametrize("i", range(len(BUILD)))
 def test_plan_runs_the_first_build_step_not_done(cfg, w, i):
     before = BUILD[i - 1].name if i else None
-    decision = plan(w, evidence_through(before), Outcome(G), _at(11, 29, 3), cfg.refresh)
+    # The old export is cleared only before clear_by (11-27 14:15).
+    now = w.start_at if i == 0 else _at(11, 29, 3)
+    decision = plan(w, evidence_through(before), Outcome(G), now, cfg.refresh)
     assert decision == Run(BUILD[i].name, w.swap_by)
 
 
@@ -534,7 +536,7 @@ def test_tick_a_late_first_start_leaves_the_previous_export_on_disk(cfg, db):
 
 
 def test_tick_writes_the_terminal_outcome_once(cfg, db):
-    # 2026-12-01 11:00 is swap_by and nothing was built.
+    # 2026-12-01 11:00 is past swap_by (11-30 14:30) and nothing was built.
     result = tick(cfg, lambda: _at(12, 1, 11), _never)
     out = read_outcome(cfg, G)
     assert result.decision == Finish(Status.SKIPPED_LATE, S.GOLDEN)
@@ -586,7 +588,7 @@ def test_status_changes_nothing(cfg, db):
     before = tree()
     report = status(cfg, lambda: _at(11, 30, 3))
     assert tree() == before
-    assert report["next"] == {"run": "publish", "deadline": _at(12, 1, 11).isoformat()}
+    assert report["next"] == {"run": "publish", "deadline": _at(11, 30, 14, 30).isoformat()}
     assert report["work_lock"] == "free"
     assert [s["done"] for s in report["steps"]] == [True] * 9 + [False] * 5
 

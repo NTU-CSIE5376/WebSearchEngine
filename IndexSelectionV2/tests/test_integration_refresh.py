@@ -45,7 +45,7 @@ from isel.refresh import (
 pytestmark = pytest.mark.integration
 
 G = date(2026, 12, 1)
-START = datetime(2026, 11, 29, 3, 0, tzinfo=UTC)
+START = datetime(2026, 11, 27, 3, 0, tzinfo=UTC)   # before clear_by (11-27 14:15)
 OPEN = datetime(2026, 10, 15, 12, 0, tzinfo=UTC)
 S = StepName
 
@@ -254,7 +254,7 @@ def test_a_crash_after_the_swap_still_syncs_after_swap_by(selectdb, tmp_path, wo
     with pytest.raises(Crash):
         _until_finished(cfg, clock, _runner(world, clock, crash_after=S.SWAP))
     runner = _runner(world, clock)
-    clock.at = datetime(2026, 12, 1, 11, 10, tzinfo=UTC)       # past swap_by (11:00)
+    clock.at = datetime(2026, 12, 1, 11, 10, tzinfo=UTC)       # past swap_by (11-30 14:30)
     assert tick(cfg, clock, runner).decision.step is S.VERIFY
     assert isinstance(tick(cfg, clock, runner).decision, Idle)  # the sync waits for 20:00
     clock.at = datetime(2026, 12, 1, 20, 5, tzinfo=UTC)

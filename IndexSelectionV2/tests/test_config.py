@@ -95,7 +95,7 @@ def test_base_config_loads(base_cfg):
     ("[refresh]\nstart_time = '2:15pm'\n", "HH:MM"),
     # 2 minutes is shorter than 5 swap retries x 30 s.
     ("[refresh]\nswap_margin_min = 2\n", "swap_margin_min must exceed"),
-    ("[refresh]\nswap_margin_min = 3500\n", "no time between the cycle start and swap_by"),
+    ("[refresh]\nswap_margin_min = 5100\n", "no time between the cycle start and swap_by"),
     ("[refresh]\nstart_grace_min = 0\n", "start_grace_min must be > 0"),
     ("[refresh]\nsync_budget_min = 0\n", "sync_budget_min must be 1 to 1439"),
     ("[refresh]\nsync_budget_min = 1440\n", "sync_budget_min must be 1 to 1439"),

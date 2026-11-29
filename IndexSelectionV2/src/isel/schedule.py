@@ -58,7 +58,7 @@ class Window:
     golden_day: date
     start_at: datetime      # G - start_days_before at start_time: the cycle may begin
     clear_by: datetime      # start_at + start_grace_min: no later clear of the old export
-    swap_by: datetime       # freeze_start - swap_margin_min: no build step runs past it
+    swap_by: datetime       # swap_by_minutes from G's midnight: no build step runs past it
     freeze_start: datetime  # the metric reads the list from here ...
     freeze_end: datetime    # ... to here
     ends_at: datetime       # the next golden day's start_at
@@ -122,6 +122,16 @@ def _at(day: date, hhmm: str) -> datetime:
         minutes=hhmm_minutes(hhmm))
 
 
+def swap_by_minutes(cfg: Config) -> int:
+    """`swap_by` in minutes from G's midnight: G-1 `rank.pull_start` - `swap_margin_min`.
+
+    The crawlerdb text pull and the G-1 index build must hold the new list, or G has no
+    index of the list the metric reads and the rank job refuses G. A cycle that misses
+    it keeps the old list and its index. It is always before G's freeze.
+    """
+    return hhmm_minutes(cfg.rank.pull_start) - 24 * 60 - cfg.refresh.swap_margin_min
+
+
 def _start_at(golden_day: date, cfg: Config) -> datetime:
     return _at(golden_day - timedelta(days=cfg.refresh.start_days_before),
                cfg.refresh.start_time)
@@ -141,7 +151,7 @@ def window(golden_day: date, cfg: Config) -> Window:
     start_at = _start_at(golden_day, cfg)
     return Window(golden_day, start_at,
                   start_at + timedelta(minutes=cfg.refresh.start_grace_min),
-                  freeze_start - timedelta(minutes=cfg.refresh.swap_margin_min),
+                  _at(golden_day, "00:00") + timedelta(minutes=swap_by_minutes(cfg)),
                   freeze_start, freeze_end, _start_at(following, cfg))
 
 

@@ -672,7 +672,7 @@ def _validate_selectdb(cfg: Config, need: Any) -> None:
 
 def _validate_refresh(cfg: Config, need: Any) -> None:
     # Imported here: isel.schedule imports this module for hhmm_minutes.
-    from isel.schedule import min_gap_days
+    from isel.schedule import min_gap_days, swap_by_minutes
 
     r, s, db = cfg.refresh, cfg.schedule, cfg.selectdb
     need(bool(s.swap_freeze_days),
@@ -685,8 +685,8 @@ def _validate_refresh(cfg: Config, need: Any) -> None:
     need(r.swap_margin_min * 60 > db.swap_retry_attempts * db.swap_retry_backoff_s,
          "refresh.swap_margin_min must exceed selectdb.swap_retry_attempts x "
          "swap_retry_backoff_s, or a retried swap runs into the freeze")
-    freeze_start, freeze_end = (hhmm_minutes(v) for v in s.swap_freeze_window)
-    swap_by = r.start_days_before * 24 * 60 + freeze_start - r.swap_margin_min - start
+    freeze_end = hhmm_minutes(s.swap_freeze_window[1])
+    swap_by = r.start_days_before * 24 * 60 + swap_by_minutes(cfg) - start
     need(swap_by > 0, "refresh.swap_margin_min leaves no time between the cycle start and swap_by")
     need(0 < r.start_grace_min < swap_by,
          "refresh.start_grace_min must be > 0 and end before swap_by")

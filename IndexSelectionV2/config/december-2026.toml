@@ -16,8 +16,3 @@ month_window = ["00:00", "16:00"]
 [schedule]
 swap_freeze_days = [1, 15]               # new lists only for Dec 1 and Dec 15; Dec 8 reads
 swap_freeze_window = ["00:00", "16:00"]  # the Dec 1 list, rebuilt into a newer index
-
-[refresh]
-start_days_before = 4                    # swap ~G-4 evening: ~3 days of recrawl before
-                                         # the G-1 index build. No batch falls in the two
-                                         # extra days, so training loses nothing

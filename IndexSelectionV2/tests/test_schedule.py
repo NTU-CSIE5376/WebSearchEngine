@@ -67,34 +67,43 @@ def test_the_shortest_gap_needs_a_golden_day():
 
 def test_the_window_of_a_golden_day(base_cfg):
     assert window(date(2026, 12, 1), base_cfg) == Window(
-        date(2026, 12, 1), start_at=_at(2026, 11, 29, 2, 15),
-        clear_by=_at(2026, 11, 29, 14, 15), swap_by=_at(2026, 12, 1, 11, 0),
+        date(2026, 12, 1), start_at=_at(2026, 11, 27, 2, 15),
+        clear_by=_at(2026, 11, 27, 14, 15), swap_by=_at(2026, 11, 30, 14, 30),
         freeze_start=_at(2026, 12, 1, 11, 30), freeze_end=_at(2026, 12, 1, 20, 0),
-        ends_at=_at(2026, 12, 14, 2, 15))
+        ends_at=_at(2026, 12, 12, 2, 15))
 
 
 def test_the_window_of_a_16th(base_cfg):
     w = window(date(2026, 12, 16), base_cfg)
-    assert (w.start_at, w.swap_by) == (_at(2026, 12, 14, 2, 15), _at(2026, 12, 16, 11, 0))
+    assert (w.start_at, w.swap_by) == (_at(2026, 12, 12, 2, 15), _at(2026, 12, 15, 14, 30))
+
+
+def test_swap_by_comes_before_the_g_minus_1_rank_pull(base_cfg):
+    # G-1 rank.pull_start (15:00) - swap_margin_min (30): the pull and the build hold
+    # the new list, whatever the freeze.
+    assert window(date(2026, 12, 1), base_cfg).swap_by == _at(2026, 11, 30, 14, 30)
+    cfg = replace(base_cfg, "rank", pull_start="12:00")
+    cfg = replace(cfg, "schedule", swap_freeze_window=["00:00", "16:00"])
+    assert window(date(2026, 12, 1), cfg).swap_by == _at(2026, 11, 30, 11, 30)
 
 
 def test_a_cycle_spans_the_new_year(base_cfg):
     w = window(date(2027, 1, 1), base_cfg)
-    assert (w.start_at, w.ends_at) == (_at(2026, 12, 30, 2, 15), _at(2027, 1, 14, 2, 15))
+    assert (w.start_at, w.ends_at) == (_at(2026, 12, 28, 2, 15), _at(2027, 1, 12, 2, 15))
     assert window(date(2026, 12, 16), base_cfg).ends_at == w.start_at
 
 
 @pytest.mark.parametrize("golden_day, ends_at", [
-    (date(2027, 2, 16), _at(2027, 2, 27, 2, 15)),    # March 1 - 2 days, common year
-    (date(2028, 2, 16), _at(2028, 2, 28, 2, 15)),    # leap year: Feb 29 exists
+    (date(2027, 2, 16), _at(2027, 2, 25, 2, 15)),    # March 1 - 4 days, common year
+    (date(2028, 2, 16), _at(2028, 2, 26, 2, 15)),    # leap year: Feb 29 exists
 ])
-def test_a_february_cycle_ends_two_days_before_march_1(base_cfg, golden_day, ends_at):
+def test_a_february_cycle_ends_four_days_before_march_1(base_cfg, golden_day, ends_at):
     assert window(golden_day, base_cfg).ends_at == ends_at
 
 
 def test_day_31_skips_short_months(base_cfg):
     cfg = replace(base_cfg, "schedule", swap_freeze_days=[31])
-    assert window(date(2027, 1, 31), cfg).ends_at == _at(2027, 3, 29, 2, 15)
+    assert window(date(2027, 1, 31), cfg).ends_at == _at(2027, 3, 27, 2, 15)
     with pytest.raises(ValueError, match=r"not a schedule\.swap_freeze_days day"):
         window(date(2027, 4, 30), cfg)
 
@@ -106,8 +115,8 @@ def test_a_freeze_until_midnight_ends_the_next_day(base_cfg):
 
 
 @pytest.mark.parametrize("now, golden_day", [
-    (_at(2026, 11, 29, 2, 15), date(2026, 12, 1)),                         # start_at itself
-    (_at(2026, 11, 29, 2, 15) - timedelta(microseconds=1), date(2026, 11, 16)),
+    (_at(2026, 11, 27, 2, 15), date(2026, 12, 1)),                         # start_at itself
+    (_at(2026, 11, 27, 2, 15) - timedelta(microseconds=1), date(2026, 11, 16)),
     (_at(2026, 12, 6), date(2026, 12, 1)),                                 # after G, same cycle
     (_at(2026, 11, 17), date(2026, 11, 16)),                               # a late deploy
 ])
@@ -133,9 +142,9 @@ def test_the_december_overlay_cycles_on_dec_1_and_15_only():
     cfg = load_config([BASE, BASE.parent / "december-2026.toml"])
     dec1, dec15 = window(date(2026, 12, 1), cfg), window(date(2026, 12, 15), cfg)
     assert (dec1.start_at, dec1.clear_by, dec1.swap_by) == (
-        _at(2026, 11, 27, 2, 15), _at(2026, 11, 27, 14, 15), _at(2026, 11, 30, 23, 30))
+        _at(2026, 11, 27, 2, 15), _at(2026, 11, 27, 14, 15), _at(2026, 11, 30, 14, 30))
     assert dec1.ends_at == dec15.start_at == _at(2026, 12, 11, 2, 15)
-    assert dec15.swap_by == _at(2026, 12, 14, 23, 30)
+    assert dec15.swap_by == _at(2026, 12, 14, 14, 30)
     # Dec 8's head set is read under the Dec 1 list: no cycle and no swap around it.
     assert cycle_at(_at(2026, 12, 8, 1), cfg).golden_day == date(2026, 12, 1)
     with pytest.raises(ValueError, match=r"not a schedule\.swap_freeze_days day"):
