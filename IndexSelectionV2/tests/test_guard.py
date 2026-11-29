@@ -7,6 +7,7 @@ from conftest import FakeConn
 
 from isel.pg import (
     ByteRate,
+    ReadDeadline,
     ReadGuard,
     ReadOnlySession,
     next_allowed_start,
@@ -135,6 +136,52 @@ def test_window_is_checked_again_after_the_load_probe(base_cfg):
     (started,) = [at for (text, _), at in zip(conn.executed, conn.executed_at, strict=True)
                   if text == "SELECT 1"]
     assert started >= t("2026-10-08 06:10")
+
+
+def test_guard_stops_pausing_on_io_before_the_deadline(base_cfg):
+    # The TA's run: a lookup admitted at 17:29 under IO load that lasts past 19:00.
+    g = base_cfg.guard
+    clock = FakeClock(t("2026-11-30 17:29"))
+    guard, _ = _guard(base_cfg, clock, [g.max_io_waiters + 5] * 1000)
+    deadline = t("2026-11-30 17:40")
+    with pytest.raises(ReadDeadline):
+        guard.wait(120, deadline)
+    assert g.pause_s in clock.slept
+    assert clock.now + timedelta(seconds=120) <= deadline
+
+
+def test_guard_does_not_sleep_through_a_window_that_opens_past_the_deadline(base_cfg):
+    clock = FakeClock(t("2026-10-08 06:05"))
+    guard, calls = _guard(base_cfg, clock, [0] * base_cfg.guard.probes)
+    with pytest.raises(ReadDeadline):
+        guard.wait(60, t("2026-10-08 06:10"))
+    assert (clock.slept, calls) == ([], [])
+
+
+def test_guard_deadline_counts_the_load_probe(base_cfg):
+    # 05:56:00 + 120 s fits before :58; after the 2 s probe only 06:10 does.
+    clock = FakeClock(t("2026-10-08 05:56"))
+    guard, _ = _guard(base_cfg, clock, [0] * base_cfg.guard.probes)
+    with pytest.raises(ReadDeadline):
+        guard.wait(120, t("2026-10-08 06:11"))
+    assert clock.now < t("2026-10-08 05:58")
+
+
+def test_guard_lets_a_statement_through_that_ends_by_the_deadline(base_cfg):
+    clock = FakeClock(t("2026-10-08 05:20"))
+    guard, _ = _guard(base_cfg, clock, [0] * base_cfg.guard.probes)
+    guard.wait(120, t("2026-10-08 05:23"))
+    assert clock.now + timedelta(seconds=120) <= t("2026-10-08 05:23")
+
+
+def test_unguarded_session_sends_no_statement_that_would_end_past_the_deadline():
+    at = t("2026-10-08 05:20")
+    conn = FakeConn(rows={"SELECT 1": [(1,)]})
+    session = ReadOnlySession(conn, timeout_s=120, now=lambda: at)
+    with pytest.raises(ReadDeadline):
+        session.fetchall("SELECT 1", deadline=at + timedelta(seconds=119))
+    assert conn.executed == []
+    assert session.fetchall("SELECT 1", deadline=at + timedelta(seconds=120)) == [(1,)]
 
 
 def test_guard_reuses_a_fresh_load_reading(base_cfg):

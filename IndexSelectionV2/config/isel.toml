@@ -396,9 +396,10 @@ crawlerdb_text_max_docs = 100            # the build drops a crawlerdb title or 
 crawlerdb_text_chunk = 2000              # URLs per crawlerdb lookup, one primary-key read
 crawlerdb_anchor_chars = 200             # anchor text kept per doc
 crawlerdb_text_file_rows = 1000000       # docs per Parquet file of the dataset
-crawlerdb_text_max_minutes = 0.0         # stop the lookup after this long and keep what it
-                                         # found, best ranks first, and send no lookup the
-                                         # read guard would hold past it; 0 = no limit.
+crawlerdb_text_max_minutes = 0.0         # end the lookups this long after the first and
+                                         # keep what they found, best ranks first; the read
+                                         # guard admits no lookup that could end later, at
+                                         # its full statement timeout; 0 = no limit.
                                          # Host-specific (host2.toml)
 
 [rank]                                   # `isel rank --loop`: the rank rate of each

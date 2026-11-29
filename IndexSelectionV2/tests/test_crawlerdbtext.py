@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from isel.crawlerdbtext import (
     run_pull,
 )
 from isel.io import LockBusy, file_lock, open_duckdb, write_parquet_atomic
-from isel.pg import ReadOnlySession, assert_read_only_sql
+from isel.pg import ReadGuard, ReadOnlySession, assert_read_only_sql
 from isel.recrawl import TEXT_SCHEMA
 from isel.refresh import work_lock
 from isel.textindex import (
@@ -107,17 +108,35 @@ def cfg(tmp_path):
                    crawlerdb_text_root=str(tmp_path / "crawlerdb_text"))
 
 
-class _OpenGuard:
-    """A read guard that lets every statement through at once."""
+class _Clock:
+    """Wall time that moves only when the read guard sleeps."""
 
-    def wait(self, timeout_s: float) -> None:
-        pass
+    def __init__(self, at: datetime) -> None:
+        self.at = at
+        self.slept: list[float] = []
+
+    def now(self) -> datetime:
+        return self.at
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.at += timedelta(seconds=seconds)
 
 
-def _pull(cfg, db: CrawlerDb, tmp_path: Path, guarded: bool = False, **kw) -> dict:
-    session = ReadOnlySession(db, timeout_s=120)
+def _pull(cfg, db: CrawlerDb, tmp_path: Path, guarded: bool = False,
+          io_waiters: Callable[[], int] = lambda: 0, **kw) -> dict:
+    """A pull through a session of `timeout_s` 120; `guarded` adds the real read guard.
+
+    The guarded pull runs on a `_Clock` from `now()`: the guard's waits move the time
+    the pull sees, as they would on the server.
+    """
+    session = ReadOnlySession(db, timeout_s=120, now=kw.get("now", lambda: datetime.now(UTC)))
     if guarded:
-        session.guard = _OpenGuard()
+        clock = _Clock(kw.pop("now", lambda: OPEN_HOUR)())
+        session = ReadOnlySession(db, timeout_s=120, now=clock.now)
+        session.guard = ReadGuard(cfg.guard, io_waiters, now=clock.now, sleep=clock.sleep,
+                                  monotonic=lambda: clock.at.timestamp())
+        kw["now"] = clock.now
     return pull_crawlerdb_text(cfg, session, _router(), tmp_path / "text", **kw)
 
 
@@ -221,9 +240,11 @@ def test_a_rerun_replaces_the_dataset(cfg, tmp_path):
 def test_a_run_past_its_time_stops_and_leaves_what_it_found(cfg, tmp_path):
     seconds = iter(range(0, 10_000, 40))
     db = _everything(*LISTED)
-    timed = replace(cfg, "text_index", crawlerdb_text_chunk=1, crawlerdb_text_max_minutes=1.0)
-    report = _pull(timed, db, tmp_path, clock=lambda: next(seconds))
-    # The lookups start at 40; the clock reads 80 before the first and 120 before the second.
+    timed = replace(cfg, "text_index", crawlerdb_text_chunk=1, crawlerdb_text_max_minutes=3.0)
+    report = _pull(timed, db, tmp_path,
+                   now=lambda: OPEN_HOUR + timedelta(seconds=next(seconds)))
+    # The lookups start at 40 s, so they end by 220 s. At its 120 s timeout the first
+    # lookup, sent at 80 s, ends in time; the second, at 120 s, would not.
     assert [urls for _, urls in db.executed] == [[CHALLENGED]]
     assert (report["stopped"], report["docs_wanted"], report["docs_found"]) == (True, 3, 1)
     assert set(_dataset(cfg)) == {_doc_id(CHALLENGED)}
@@ -363,6 +384,35 @@ def test_a_pull_stopped_at_its_deadline_keeps_the_older_rows_it_did_not_find(cfg
     assert rows[_doc_id(asked)] == (f"new title of {asked}", None)
     assert all(rows[_doc_id(u)] == (f"title of {u}", f"anchor of {u}")
                for u in (CHALLENGED, EMPTY, VINEGARY) if u != asked)
+
+
+def test_a_pull_under_io_load_stops_before_its_deadline_and_keeps_what_it_found(cfg,
+                                                                              tmp_path):
+    # The TA's run: the load rises after the first lookup and stays high past 19:00.
+    # Each lookup reads the load afresh: the fake clock moves only while the guard sleeps.
+    one = replace(replace(cfg, "text_index", crawlerdb_text_chunk=1), "guard", probe_ttl_s=0.0)
+    db = _everything(*LISTED)
+    probes = iter([0] * cfg.guard.probes + [cfg.guard.max_io_waiters + 5] * 10_000)
+    until = datetime(2026, 11, 30, 17, 30, tzinfo=UTC)
+    report = _pull(one, db, tmp_path, guarded=True, io_waiters=lambda: next(probes),
+                   until=until, now=lambda: datetime(2026, 11, 30, 17, 15, tzinfo=UTC))
+    assert len(db.executed) == 1
+    assert (report["stopped"], report["docs_found"]) == (True, 1)
+    assert datetime.fromisoformat(report["finished_at"]) <= until
+    assert read_pull_record(Path(cfg.text_index.crawlerdb_text_root)) == report
+
+
+def test_a_pull_that_io_load_holds_from_the_start_leaves_the_dataset(cfg, tmp_path):
+    _pull(cfg, _everything(*LISTED), tmp_path)
+    before = _dataset(cfg)
+    db = _everything(VINEGARY)
+    with pytest.raises(ReadWindowClosed):
+        _pull(cfg, db, tmp_path, guarded=True,
+              io_waiters=lambda: cfg.guard.max_io_waiters + 5,
+              until=datetime(2026, 11, 30, 17, 30, tzinfo=UTC),
+              now=lambda: datetime(2026, 11, 30, 17, 15, tzinfo=UTC))
+    assert db.executed == []
+    assert _dataset(cfg) == before
 
 
 def test_run_pull_reads_the_shard_rule_under_the_work_lock_and_queries_without_it(
