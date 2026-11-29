@@ -36,6 +36,7 @@ G = date(2026, 11, 16)
 PULL = datetime(2026, 11, 15, 15, 0, tzinfo=UTC)       # G-1 at rank.pull_start
 BUILD = datetime(2026, 11, 15, 17, 30, tzinfo=UTC)     # G-1 at rank.build_start
 MEASURE = datetime(2026, 11, 16, 20, 0, tzinfo=UTC)    # G's guard.month_window ends
+SETTLED = MEASURE + timedelta(minutes=240)              # + rank.settle_min
 LIVE = LiveRun("run-1114", datetime(2026, 11, 14, 4, 0, tzinfo=UTC))
 TOKEN = "AfmBOoqfCkB7Gr36L8FzV4ncwpCatQZRYNOjavRk_Qp1ZbjcmArzMmZw"
 
@@ -425,8 +426,6 @@ def _no_index(w):
     (_no_golden_rows, "batch 22 has no head or random rows"),
     (_late_activation, "it is not the list measured on G"),
     (_two_rows, "metric_headset_a has 2 rows dated 2026-11-16 or later"),
-    (_remeasured, "metric_headset_total 2026-11-17: total 4 and indexed_num 3"),
-    (_wrong_total, "metric_headset_b 2026-11-17: total 3"),
     (_no_live, "selectdb has no live run"),
     (_no_index, "no index of run-1114 was built before 2026-11-16"),
 ])
@@ -447,12 +446,40 @@ def _built(world):
     world.put_index(BUILD + timedelta(minutes=5), LIVE.label)
 
 
+@pytest.mark.parametrize("break_it, reason", [
+    (_remeasured, "metric_headset_total 2026-11-17: total 4 and indexed_num 3"),
+    (_wrong_total, "metric_headset_b 2026-11-17: total 3"),
+])
+def test_counts_that_disagree_wait_for_metric_then_refuse(world, break_it, reason):
+    _built(world)
+    break_it(world)
+    out = world.tick(MEASURE)
+    assert out["decision"] == "idle" and "for Metric to measure again" in out["why"]
+    assert world.record().status is not Status.REFUSED
+    assert world.tick(SETTLED - timedelta(seconds=1))["decision"] == "idle"
+    assert world.tick(SETTLED)["decision"] == "refuse"
+    record = world.record()
+    assert record.status is Status.REFUSED and reason in record.reason
+    assert world.metric.writes == 0 and world.pins() == {}
+
+
+def test_counts_measured_again_within_settle_min_are_written(world):
+    # The 18:00 head set rewrote random's shared URLs; Metric then measures random again.
+    _built(world)
+    row = world.metric.coverage["metric_randomset_a"][STAT_DATE["random"]]
+    row["total"] += 1
+    assert world.tick(MEASURE)["decision"] == "idle"
+    row["total"] -= 1
+    assert world.tick(MEASURE + timedelta(minutes=30))["decision"] == "measurewrite"
+    assert world.ranked() == RANKED
+
+
 @pytest.mark.parametrize("off_by", [1, -1])
 def test_a_count_off_by_one_refuses(world, off_by):
     # Metric counts the rows it measured: any difference means the rows changed after.
     _built(world)
     world.metric.coverage["metric_headset_a"][STAT_DATE["head"]]["total"] += off_by
-    world.tick(MEASURE)
+    world.tick(SETTLED)
     record = world.record()
     assert record.status is Status.REFUSED and "metric_headset_a" in record.reason
     assert world.metric.writes == 0
@@ -622,7 +649,7 @@ def test_a_refusal_drops_the_pin(world):
     world.tick(BUILD)
     world.tick(datetime(2026, 11, 16, 0, 10, tzinfo=UTC))
     _wrong_total(world)
-    world.tick(MEASURE)
+    world.tick(SETTLED)
     assert world.record().status is Status.REFUSED and world.pins() == {}
 
 

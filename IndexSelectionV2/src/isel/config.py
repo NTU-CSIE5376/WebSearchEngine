@@ -211,6 +211,7 @@ class RankCfg:
     pull_start: str
     build_start: str
     build_latest: str
+    settle_min: int
     poll_s: float
     max_attempts: int
     writer_dsn_env: str
@@ -712,6 +713,7 @@ def _validate_rank(cfg: Config, need: Any) -> None:
     # The job ranks every batch day; a refresh cycle's golden day is one of them.
     need(set(cfg.schedule.swap_freeze_days) <= set(cfg.guard.month_days),
          "guard.month_days must hold every schedule.swap_freeze_days day")
+    need(0 <= r.settle_min < 24 * 60, "rank.settle_min must be 0 to 1439")
     need(r.poll_s > 0, "rank.poll_s must be > 0")
     need(r.max_attempts >= 1, "rank.max_attempts must be >= 1")
     need(all(f"{{{k}}}" in r.coverage_table_fmt for k in ("tag", "team")),

@@ -211,7 +211,11 @@ same day.
   - a coverage row of G in every table of the batch's tags;
   - no golden row with a NULL `shard_id`: every row was measured after it was inserted
     (until then it waits);
-  - every row's counts exactly equal to the coverage rows' `total` and `indexed_num`;
+  - every row's counts exactly equal to the coverage rows' `total` and `indexed_num`.
+    Counts that disagree wait `rank.settle_min` (240 min) after the guard window, then
+    refuse G: in a normal month the 18:00 head set deletes and re-inserts the URLs of
+    the keywords it shares with random (b20: 52 keywords, random indexed 1,852 in the
+    rows against 1,849 in its 12:00 row), and Metric then measures random again;
   - every row's `is_indexed` equal to the live list's answer for its lookup URLs, so
     Metric measured this list. Metric and isel pin the same w3lib (#52), so they
     spell each golden URL alike;
@@ -280,6 +284,12 @@ same day.
   snapshot; `<G>.ranked.parquet` each row's flags. Every step can run again after a
   crash and gives the same values. A G that stays `pending` keeps its pin; delete the
   pin file by hand to let a build drop the index.
+- **Recover a refused or failed G.** A final record never acts again. Fix the cause
+  first (`--dry-run` lists it), then move `work/rank/<G>.json` away, and
+  `<G>.snapshot.json` too if metricdb changed on purpose, or the next tick refuses
+  again. The scheduled job picks G up again until the next G's `rank.pull_start`;
+  after that, run `rank --golden-day G`. A pull record with `status: done` and
+  `stopped: true` holds a partial dataset: the build still runs on it.
 - `--dry-run` prints what a tick would do, every refusal reason, the coverage rows still
   missing, the rows not yet measured and those whose `is_indexed` disagrees with the
   list, plus both counts on G's index (its pin, or the one it would pin); it builds,

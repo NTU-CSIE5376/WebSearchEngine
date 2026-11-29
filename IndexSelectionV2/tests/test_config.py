@@ -80,6 +80,7 @@ def test_base_config_loads(base_cfg):
     ("[rank]\nbuild_start = '19:30'\n", "must be in order within G-1"),
     ("[rank]\npull_start = '17:31'\n", "must be in order within G-1"),
     ("[rank]\nbuild_latest = '24:00'\n", "must be in order within G-1"),
+    ("[rank]\nsettle_min = -1\n", "rank.settle_min must be 0 to 1439"),
     # A refresh cycle's golden day the rank job would never rank.
     ("[schedule]\nswap_freeze_days = [1, 15]\n", "guard.month_days must hold every"),
     ("[rank]\ncoverage_table_fmt = 'metric_{tag}set'\n", "{tag} and {team}"),
