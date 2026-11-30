@@ -37,7 +37,7 @@ from isel.io import (
     sql_str,
     write_parquet_atomic,
 )
-from isel.pg import ReadOnlySession, next_allowed_start, open_crawlerdb
+from isel.pg import ReadDeadline, ReadOnlySession, open_crawlerdb
 from isel.pull import _table_name
 from isel.textindex import (
     PULL_RECORD,
@@ -99,15 +99,6 @@ def _chunks(docs: Iterable[pa.RecordBatch], router: ShardRouter,
     yield from sorted(pending.items())
 
 
-def _window_wait(cfg: Config, session: ReadOnlySession, now: Callable[[], datetime]) -> float:
-    """Seconds the read guard would hold the next lookup for its read window; 0 unguarded."""
-    if session.guard is None:
-        return 0.0
-    current = now()
-    return (next_allowed_start(current, session.timeout_s or 0, cfg.guard)
-            - current).total_seconds()
-
-
 def _text(value: str | None, chars: int | None = None) -> str | None:
     return (value or "").strip()[:chars] or None
 
@@ -153,12 +144,12 @@ def pull_crawlerdb_text(cfg: Config, session: ReadOnlySession, router: ShardRout
     """Replaces the dataset under `crawlerdb_text_root` with what crawlerdb holds now.
 
     The docs asked for are the listed docs that `pick_docs` leaves without text, best list
-    rank first. After `crawlerdb_text_max_minutes` of lookups, or at `until`, no further one
-    starts, and the report says `stopped`. A stopped pull keeps the previous dataset's rows
-    of the wanted docs it found nothing for, so it never holds less than before.
-
-    A lookup that the read guard would hold past the limit or `until` is not sent either:
-    the guard can wait out a closed read window for hours.
+    rank first. The lookups end by the earlier of `crawlerdb_text_max_minutes` after the
+    first one and `until`: the read guard sends a lookup only if it can end by then at
+    the session's full statement timeout, and raises instead of waiting out a closed read
+    window or a load pause past it. The report then says `stopped`. A stopped pull keeps
+    the previous dataset's rows of the wanted docs it found nothing for, so it never holds
+    less than before.
 
     The new files are written beside the dataset and take its place only at the end, so a
     run that fails, or stops before its first lookup, leaves the previous dataset as it
@@ -211,11 +202,6 @@ def _pull(cfg: Config, session: ReadOnlySession, router: ShardRouter, text_root:
         files += 1
         rows.clear()
 
-    def closed(wait_s: float, deadline: float | None) -> bool:
-        if deadline is not None and clock() + wait_s >= deadline:
-            return True
-        return until is not None and now() + timedelta(seconds=wait_s) >= until
-
     con = open_duckdb(cfg, cfg.work_dir / "text_index" / "crawlerdb_text_tmp")
     try:
         pick_docs(con, text_root, prior_file, cfg.recrawl.challenge_sha1)
@@ -228,14 +214,18 @@ def _pull(cfg: Config, session: ReadOnlySession, router: ShardRouter, text_root:
                            ).to_arrow_reader(t.read_batch_rows)
         # The limit bounds the time on crawlerdb, not the local pick of the docs before it.
         lookups_started = clock()
-        deadline = (lookups_started + 60 * t.crawlerdb_text_max_minutes
-                    if t.crawlerdb_text_max_minutes else None)
+        limit = (now() + timedelta(minutes=t.crawlerdb_text_max_minutes)
+                 if t.crawlerdb_text_max_minutes else None)
+        deadline = min((d for d in (limit, until) if d is not None), default=None)
         for shard, urls in _chunks(docs, router, t.crawlerdb_text_chunk):
-            if closed(_window_wait(cfg, session, now), deadline):
+            try:
+                found_rows = session.fetchall(lookup_sql(cfg, shard), (list(urls),),
+                                              deadline=deadline)
+            except ReadDeadline:
                 stopped = True
                 break
             queries += 1
-            for url, title, anchor in session.fetchall(lookup_sql(cfg, shard), (list(urls),)):
+            for url, title, anchor in found_rows:
                 doc_id = urls[url]
                 title, anchor = _text(title), _text(anchor, t.crawlerdb_anchor_chars)
                 if doc_id in seen or (title is None and anchor is None):

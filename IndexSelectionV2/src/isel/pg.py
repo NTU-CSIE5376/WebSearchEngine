@@ -63,6 +63,16 @@ class ReadOnlyViolation(RuntimeError):
     """Raised when code tries to send a non-read statement."""
 
 
+class ReadDeadline(RuntimeError):
+    """Raised when a statement could not start and end at its full timeout by a deadline."""
+
+
+def _check_deadline(start: datetime, timeout_s: float, deadline: datetime | None) -> None:
+    if deadline is not None and start + timedelta(seconds=timeout_s) > deadline:
+        raise ReadDeadline(f"a {timeout_s:.0f} s statement starting at {start.isoformat()} "
+                           f"would end after the deadline {deadline.isoformat()}")
+
+
 def require_env(name: str) -> str:
     """Returns env var `name`, or the content of the file named by `<name>_FILE`.
 
@@ -399,32 +409,40 @@ class ReadGuard:
         self._reading = (self._monotonic(), statistics.median(samples))
         return self._reading[1]
 
-    def _sleep_until_window(self, timeout_s: float) -> bool:
+    def _sleep_until_window(self, timeout_s: float, deadline: datetime | None) -> bool:
         """Sleeps until a window opens; True if it had to sleep."""
         now = self._now()
         start = next_allowed_start(now, timeout_s, self._g)
+        _check_deadline(start, timeout_s, deadline)
         if start <= now:
             return False
         log.info("read window closed; sleeping until %s", start.isoformat())
         self._sleep((start - now).total_seconds())
         return True
 
-    def wait(self, timeout_s: float) -> None:
+    def wait(self, timeout_s: float, deadline: datetime | None = None) -> None:
         """Blocks until a statement that may run `timeout_s` seconds is allowed to start.
 
         The window is checked again after the load probe, which takes time itself,
-        so the statement starts right after a passing window check.
+        so the statement starts right after a passing window check. With a `deadline`
+        the statement must also end by it at its full timeout; a window or a load pause
+        that would end too late raises before sleeping.
+
+        Raises:
+            ReadDeadline: If the statement cannot start and end by `deadline`.
         """
         while True:
-            if self._sleep_until_window(timeout_s):
+            if self._sleep_until_window(timeout_s, deadline):
                 continue
             load = self._load()
             if load > self._g.max_io_waiters:
+                _check_deadline(self._now() + timedelta(seconds=self._g.pause_s), timeout_s,
+                                deadline)
                 log.info("%s backends wait on IO (max %d); pausing %.0f s",
                          load, self._g.max_io_waiters, self._g.pause_s)
                 self._sleep(self._g.pause_s)
                 continue
-            if not self._sleep_until_window(timeout_s):
+            if not self._sleep_until_window(timeout_s, deadline):
                 return
 
 
@@ -432,18 +450,22 @@ class ReadOnlySession:
     """A connection wrapper that only lets paced read statements through."""
 
     def __init__(self, conn: psycopg.Connection, pacer: Pacer | None = None,
-                 timeout_s: int | None = None, io_wait_types: Sequence[str] = ("IO",)) -> None:
+                 timeout_s: int | None = None, io_wait_types: Sequence[str] = ("IO",),
+                 now: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
         self.conn = conn
         self._pacer = pacer or Pacer(0.0)
         self.timeout_s = timeout_s
         self._io_wait_types = list(io_wait_types)
+        self._now = now
         # Set after construction: the guard probes load through this session.
         self.guard: ReadGuard | None = None
 
-    def _admit(self) -> None:
+    def _admit(self, deadline: datetime | None = None) -> None:
         self._pacer.wait()
         if self.guard is not None:
-            self.guard.wait(self.timeout_s or 0)
+            self.guard.wait(self.timeout_s or 0, deadline)
+        else:
+            _check_deadline(self._now(), self.timeout_s or 0, deadline)
 
     def io_waiters(self) -> int:
         """Active backends of other applications waiting on IO (not guarded)."""
@@ -467,10 +489,19 @@ class ReadOnlySession:
     def _text(self, query: str | sql.Composable) -> str:
         return query if isinstance(query, str) else query.as_string(self.conn)
 
-    def fetchall(self, query: str | sql.Composable, params: Sequence[Any] | None = None) -> list:
+    def fetchall(self, query: str | sql.Composable, params: Sequence[Any] | None = None, *,
+                 deadline: datetime | None = None) -> list:
+        """The statement's rows; with a `deadline` it is sent only if it ends by then.
+
+        The session's `statement_timeout` bounds the statement on the server, so one
+        admitted against the deadline at its full timeout cannot run past it.
+
+        Raises:
+            ReadDeadline: If the statement cannot start and end by `deadline`.
+        """
         text = self._text(query)
         assert_read_only_sql(text)
-        self._admit()
+        self._admit(deadline)
         with self.conn.cursor() as cur:
             cur.execute(text, params)
             return cur.fetchall()

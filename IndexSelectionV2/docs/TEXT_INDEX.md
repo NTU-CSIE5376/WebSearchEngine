@@ -71,12 +71,14 @@ Local engine: `OS_HEAP=3g docker compose -f deploy/compose.opensearch.yaml up -d
     it read), `started_at`, `finished_at`, the counts and `stopped`. A build reads it
     under the build lock and records it as `crawlerdb_text_run`. A dataset without one,
     such as one pulled before records, belongs to no run.
-  - After `crawlerdb_text_max_minutes` of lookups no new one starts; the docs not asked
-    yet stay out, and the report says `stopped`. The limit starts at the first lookup,
-    after the local pick of the docs. A lookup that the read guard would hold for a
-    closed window past the limit is not sent either, so a run never sleeps through a
-    golden day. A caller's deadline (`until`, the rank job's `rank.build_start`) stops it
-    the same way. A run stopped before its first lookup fails with `ReadWindowClosed`
+  - The lookups end by `crawlerdb_text_max_minutes` after the first one, which comes
+    after the local pick of the docs, or by a caller's earlier deadline (`until`, the
+    rank job's `rank.build_start`). The deadline goes into the read guard: it sends a
+    lookup only if the lookup ends by then at its full statement timeout, and it raises
+    `ReadDeadline` instead of sleeping through a closed window or pausing on IO load past
+    it. The docs not asked yet stay out, and the report says `stopped`, so a run never
+    sleeps through a golden day or into the rank build. A run stopped before its first
+    lookup fails with `ReadWindowClosed`
     and leaves the old dataset. A stopped run keeps the old dataset's rows of the wanted
     docs it found nothing for (`docs_kept`), so it never holds less than before.
     `host2.toml` sets 150 minutes; 0 means no limit. The report counts the docs wanted
@@ -181,7 +183,7 @@ same day.
 - **The pull.** The dataset goes stale at every swap: the docs new on the list have no
   rows. The 11-15 trial asked 11.5M docs in 71 minutes of lookups, and the hourly closed
   windows add about 12 minutes an hour, so 2.5 h leaves room. A pull stops at
-  `rank.build_start` and keeps what it found. The text only adds words to docs without
+  `rank.build_start`, its last lookup included, and keeps what it found. The text only adds words to docs without
   text, so a build on an older dataset is still right, and the pull never stops it:
   - a held work or build lock, a lost connection or the read windows defer to the next
     tick, without an attempt, until `rank.build_start`;
