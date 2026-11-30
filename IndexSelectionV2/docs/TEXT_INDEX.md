@@ -171,8 +171,11 @@ same day.
   (`text-index-crawlerdb-text`) unless the dataset's pull record names the live run. From
   `rank.build_start` (17:30) it builds the index from the recrawl text of the live list,
   unless the newest build already holds that list and started in this window. No build
-  starts after `rank.build_latest` (19:00): a 64M build takes about 4.3 h and must end
-  before G. Before G it reads no metricdb. From the end of G's guard window
+  starts after `rank.build_latest` (23:00). G pins a build that started before G and
+  ranks only from the end of G's guard window, so a 64M build (about 4.3 h) may end
+  after midnight. The window holds a second build: one after a build that failed or
+  was killed with its container, and one after a swap that landed during the first
+  build. A second build from 23:00 ends around 03:20. Before G it reads no metricdb. From the end of G's guard window
   (`guard.month_window`) the batch is complete; the job works on G until the next G's
   `rank.pull_start`.
 - **The pull.** The dataset goes stale at every swap: the docs new on the list have no
