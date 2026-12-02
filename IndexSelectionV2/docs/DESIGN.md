@@ -56,7 +56,7 @@
 | Server temp files | No server-side sort or aggregate, `work_mem = 16MB`, no parallel workers. YugabyteDB's `crawler` role is no superuser and may not set `temp_file_limit`. |
 | Reading while the metric works | `ReadGuard` runs before every statement. A statement may not reach into the 1st and 16th 00:00–20:00 UTC or any hour's :58–:10, even at its full timeout. It pauses while more than `guard.max_io_waiters` other sessions wait on IO (median of 3 probes). A caller's deadline bounds both waits: the guard raises `ReadDeadline` rather than admit a statement that could end past it. |
 | Read load | `pull-full` reads one `yb_hash_code(url)` range per `COPY`, `full.hash_chunks` ranges per shard table (§4.1). All sessions share one budget of `full.max_mb_s` CSV bytes per second, to be set from a one-shard run on the cluster. |
-| Leaking credentials | DSNs come from env variables or secret files; JSON output passes `assert_no_secrets`. |
+| Leaking credentials | DSNs come only from env variables or secret files (`pg.require_env`) and go straight to psycopg: no record, manifest or row holds one, and config holds only the variable names. An exception message is the one way a DSN could reach a file, so the rank job records only the exception class when its message `looks_like_credential`, and refresh records the class alone. Golden keywords and URLs are written as they are: "victoria secret" is data. |
 
 **Full export.** `pull-full` opens `full.connections` sessions. Each takes whole shards
 from a shared queue and writes `full/export/shard=NNN/part-<lo>-<hi>.parquet`. Output is

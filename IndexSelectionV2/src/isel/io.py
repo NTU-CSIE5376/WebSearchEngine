@@ -31,10 +31,6 @@ TMP_SUFFIX = ".tmp"
 _SECRET_RE = re.compile(r"\b(password|passwd|secret|token)\b|://[^/\s]*:[^@/\s]*@", re.I)
 
 
-class SecretLeak(ValueError):
-    """Raised when metadata would store something that looks like a credential."""
-
-
 class LockBusy(RuntimeError):
     """Raised when another process holds a conflicting lock on the file."""
 
@@ -94,15 +90,17 @@ def commit_file(tmp: Path, final: Path) -> None:
     _fsync_dir(final.parent)
 
 
-def assert_no_secrets(payload: Any) -> None:
-    """Rejects metadata containing credentials (PR #4 stored a DSN this way)."""
-    if _SECRET_RE.search(json.dumps(payload, default=str)):
-        raise SecretLeak("metadata contains a credential-like value")
+def looks_like_credential(text: str) -> bool:
+    """True if free text such as an exception message may hold a password or a DSN.
+
+    A word match, so it also flags data like the golden keyword "victoria secret": use
+    it only to shorten text that is logged or recorded, never to refuse a write.
+    """
+    return _SECRET_RE.search(text) is not None
 
 
 def atomic_write_json(path: Path, obj: Any) -> None:
     """Writes JSON so readers see either the old or the new content."""
-    assert_no_secrets(obj)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + TMP_SUFFIX)
     with tmp.open("w", encoding="utf-8") as fh:

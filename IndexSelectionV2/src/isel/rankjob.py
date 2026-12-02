@@ -57,10 +57,9 @@ import pyarrow as pa
 from isel.config import Config, RankCfg, hhmm_minutes, timeout_seconds
 from isel.io import (
     LockBusy,
-    SecretLeak,
-    assert_no_secrets,
     atomic_write_json,
     file_lock,
+    looks_like_credential,
     read_json,
     write_parquet_atomic,
 )
@@ -797,11 +796,7 @@ def _save(cfg: Config, record: RankRecord) -> None:
 
 def _reason(exc: BaseException) -> str:
     text = f"{type(exc).__name__}: {exc}"[:_REASON_CHARS]
-    try:
-        assert_no_secrets(text)
-    except SecretLeak:
-        return type(exc).__name__
-    return text
+    return type(exc).__name__ if looks_like_credential(text) else text
 
 
 def tag_results(ranking: Ranking, ev: Evidence) -> dict[str, Any]:

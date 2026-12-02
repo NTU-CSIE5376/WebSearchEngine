@@ -317,8 +317,8 @@ class StepName(enum.StrEnum):
 class StepError:
     """The last failure: never its message.
 
-    A message can hold a DSN, and `atomic_write_json` would then refuse the outcome on
-    every tick. `kind` is an exception class name or one of the code-defined tokens
+    A message can hold a DSN, and the outcome is a file on the work mount. `kind` is an
+    exception class name or one of the code-defined tokens
     `deadline`, `no_evidence`, `exit:<code>` and `window_ended`.
     """
 
