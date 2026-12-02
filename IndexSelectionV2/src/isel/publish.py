@@ -29,7 +29,7 @@ from psycopg import sql
 from isel.config import Config
 from isel.evaluate import bootstrap, golden_by_tag, metric_rate, rates
 from isel.golden import read_golden
-from isel.io import assert_no_secrets, open_duckdb, sql_str
+from isel.io import open_duckdb, sql_str
 from isel.manifest import validate_run
 from isel.schedule import swap_allowed
 from isel.schema import LIST_TABLE
@@ -86,7 +86,7 @@ def _ensure_space(cfg: Config, admin: psycopg.Connection, k: int) -> None:
 
 
 def _model_runs_row(run: dict[str, Any]) -> dict[str, Any]:
-    row = {
+    return {
         "run_label": run["run_id"], "cutoff_datetime": run["snapshot_at"],
         "model_path": run["model_dir"], "train_metrics": run["model_meta"],
         "selection_metrics": {k: run[k] for k in
@@ -95,8 +95,6 @@ def _model_runs_row(run: dict[str, Any]) -> dict[str, Any]:
         "source_paths": {"selection_run": run["run_id"]},
         "config_sha256": run["config_sha256"], "code_version": run["code_version"],
     }
-    assert_no_secrets(row)
-    return row
 
 
 def _load_validated(cfg: Config, admin: psycopg.Connection, csv_path: Path,

@@ -398,6 +398,24 @@ def test_a_head_only_batch_ranks_head(world):
     assert world.metric.coverage["metric_headset_total"][STAT_DATE["head"]]["ranked_num"] == 2
 
 
+def test_golden_rows_with_credential_words_are_ranked_and_written(world):
+    # Dec 1's batch held "victoria secret", "trade secret" and URLs with "-token-".
+    keyword, url = "victoria secret", "https://b.com/crypto-token-crashes"
+    world.metric.rows[22] = [
+        dataclasses.replace(r, keyword=keyword if r.keyword == "alpha" else r.keyword,
+                            url=url if r.url == "https://b.com/y" else r.url)
+        for r in ROWS]
+    world.listed = (LISTED - {"https://b.com/y"}) | {canonicalize(url)}
+    world.stub.hits[keyword] = world.stub.hits.pop("alpha")
+    world.tick(BUILD)
+    world.tick(MEASURE)
+    record = world.record()
+    assert (record.status, record.attempts, record.reason) == (Status.DONE, 0, None)
+    assert world.ranked() == RANKED
+    snapshot = rankjob.snapshot_path(world.cfg, G).read_text()
+    assert keyword in snapshot and url in snapshot
+
+
 def test_a_done_record_idles(world):
     world.tick(BUILD)
     world.tick(MEASURE)
@@ -552,6 +570,17 @@ def test_attempts_end_in_failed(world):
     assert record.attempts == world.cfg.rank.max_attempts
     assert "metricdb down" in record.reason
     assert world.tick(MEASURE + timedelta(hours=2))["decision"] == "idle"
+
+
+def test_a_failure_that_names_a_dsn_records_only_the_exception_class(world):
+    def down(*args):
+        raise ConnectionError("no route to postgresql://isel:hunter2@db:5433/metricdb")
+
+    _built(world)
+    world.metric.batch_before = down
+    world.tick(MEASURE)
+    assert world.record().reason == "ConnectionError"
+    assert "hunter2" not in rankjob.record_path(world.cfg, G).read_text()
 
 
 @pytest.mark.parametrize("outage", [
