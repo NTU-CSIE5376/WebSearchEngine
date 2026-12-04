@@ -276,6 +276,20 @@ def cmd_rollback(cfg: Config, args: argparse.Namespace) -> Any:
         return rollback(cfg, conn)
 
 
+def cmd_delta(cfg: Config, args: argparse.Namespace) -> Any:
+    from isel.delta import DeltaRefused, run_delta
+
+    if args.since and not args.dry_run:
+        raise SystemExit("--since needs --dry-run: a publish scans from the live snapshot")
+    since = datetime.fromisoformat(args.since) if args.since else None
+    if since is not None and since.tzinfo is None:
+        raise SystemExit("--since needs a time zone, such as 2026-12-11T02:15:00+00:00")
+    try:
+        return run_delta(cfg, publish=args.publish, since=since)
+    except DeltaRefused as exc:
+        raise SystemExit(f"delta refused: {exc}") from exc
+
+
 def cmd_verify_live(cfg: Config, args: argparse.Namespace) -> Any:
     from isel.publish import verify_live
 
@@ -437,6 +451,16 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("swap", help="make a loaded run live")
     p.add_argument("--db-run-id", type=int, required=True)
     sub.add_parser("rollback", help="make the previous list live again")
+    p = sub.add_parser("delta", help="add pages fetched since the live snapshot to the list "
+                                     "(G-1); docs/DESIGN.md §12")
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--dry-run", action="store_true",
+                      help="scan, score and write the run under work/delta; no database "
+                           "but crawlerdb")
+    mode.add_argument("--publish", action="store_true",
+                      help="also load, swap and recrawl-sync it, within the [delta] times")
+    p.add_argument("--since", metavar="ISO",
+                   help="with --dry-run: scan from this time instead of the live snapshot")
     p = sub.add_parser("verify-live", help="indexed rate of a batch under the live list")
     p.add_argument("--batch", type=int, required=True)
     p = sub.add_parser("recrawl-sync", help="load the live run into the recrawl frontier")
@@ -511,6 +535,8 @@ COMMANDS: dict[str, Command] = {
     "publish": Command(cmd_publish, work=True),
     "swap": Command(cmd_swap, work=True),
     "rollback": Command(cmd_rollback, work=True),
+    # Takes the lock itself, shared, only after its crawlerdb scan.
+    "delta": Command(cmd_delta, work=False),
     "verify-live": Command(cmd_verify_live, work=False),
     "recrawl-sync": Command(cmd_recrawl_sync, work=True),
     # The loops run as services; holding the lock would stop refresh for good.

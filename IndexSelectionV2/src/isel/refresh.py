@@ -218,8 +218,15 @@ def _scored_state(meta: dict[str, Any] | None, model: Path, export_id: str,
 
 
 def _model_run(selection: Path, model: Path, k: int) -> str | None:
+    """The newest run `select-full` cut from `model`.
+
+    A delta run (`isel.delta`) shares the model and the snapshot, but it is not the
+    cycle's own selection: it keeps `derived_from`, so the cycle never builds on it.
+    """
     for run in sorted(selection.glob("run=*"), reverse=True):
         meta = read_json(run / MANIFEST_FILE) or {}
+        if "derived_from" in meta:
+            continue
         if (meta.get("scope"), meta.get("model_dir"), meta.get("k"), meta.get("rows")) == (
                 "full", str(model), k, k):
             return run.name.removeprefix("run=")
@@ -482,12 +489,12 @@ def _remove(path: Path) -> None:
 
 
 def _clear(job: Job) -> Any:
-    """Deletes the stale export and everything derived from it.
+    """Deletes the stale export and everything derived from it, the delta lane's too.
 
     The export goes last: a half-cleared work dir still reads STALE.
     """
     work = job.cfg.work_dir
-    for rel in ("full/scored", "sample", "positives", "datasets", "full/export"):
+    for rel in ("full/scored", "sample", "positives", "datasets", "delta", "full/export"):
         _remove(work / rel)
     return None
 

@@ -221,6 +221,18 @@ class RankCfg:
 
 
 @dataclass(frozen=True)
+class DeltaCfg:
+    """`isel delta`: pages fetched after the live snapshot, added to the live list on G-1."""
+
+    enabled: bool
+    day_offset: int
+    scan_start: str
+    publish_by: str
+    connections: int
+    max_admit: int
+
+
+@dataclass(frozen=True)
 class RecrawlCfg:
     api_url: str
     api_timeout_s: float
@@ -318,6 +330,7 @@ class Config:
     schedule: ScheduleCfg
     refresh: RefreshCfg
     rank: RankCfg
+    delta: DeltaCfg
     recrawl: RecrawlCfg
     text_index: TextIndexCfg
 
@@ -533,6 +546,7 @@ def _validate(cfg: Config) -> None:
     _validate_selectdb(cfg, need)
     _validate_refresh(cfg, need)
     _validate_rank(cfg, need)
+    _validate_delta(cfg, need)
     _validate_recrawl(cfg, need)
     _validate_text_index(cfg, need)
 
@@ -725,6 +739,19 @@ def _validate_rank(cfg: Config, need: Any) -> None:
          "rank.teams shard ranges must not overlap")
     need(timeout_seconds(r.session) <= cfg.guard.timeout_cap_s,
          "rank.session.statement_timeout must not exceed guard.timeout_cap_s")
+
+
+def _validate_delta(cfg: Config, need: Any) -> None:
+    d = cfg.delta
+    need(d.day_offset >= 1, "delta.day_offset must be >= 1")
+    need(hhmm_minutes(d.scan_start) < hhmm_minutes(d.publish_by) < 24 * 60,
+         "delta.scan_start must come before delta.publish_by within the day")
+    # On G-1 the rank job pulls crawlerdb text for the live list from rank.pull_start.
+    need(d.day_offset > 1 or hhmm_minutes(d.publish_by) <= hhmm_minutes(cfg.rank.pull_start),
+         "delta.publish_by must not be after rank.pull_start on G-1")
+    need(d.connections >= 1, "delta.connections must be >= 1")
+    need(0 < d.max_admit <= cfg.eval.k_headline,
+         "delta.max_admit must be in (0, eval.k_headline]")
 
 
 def load_config(paths: Sequence[str | Path]) -> Config:

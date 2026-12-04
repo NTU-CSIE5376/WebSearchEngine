@@ -519,3 +519,69 @@ $D --profile refresh up -d refresh     # a cycle whose run was rolled back ends 
 
 A finished cycle never acts again. After a manual swap or rollback, run
 `recrawl-sync` by hand.
+
+## 12. Delta lane (`delta.py`)
+
+A refresh cuts its list from an export that is two to four days old on the golden day
+G. Pages first fetched after that export cannot be on the list. On G=12-01 they held
+1.8 / 2.8 pt of indexCov (random / head). `isel delta` adds the best of them to the live
+list on G-1, before the rank job reads it.
+
+```
+isel delta --dry-run [--since ISO]     # scan, score, derive under work/delta; no selectdb
+isel delta --publish                   # also load, swap and recrawl-sync, inside [delta]
+```
+
+The steps:
+
+1. **Scan.** `pull_full` reads every crawlerdb row with `last_fetch_ok >= since` into
+   `work/delta/run=<live>/export`. `since` is the live run's `snapshot_at`, the export's
+   `started_at`. The scan uses `delta.connections` sessions, the read guard and the byte
+   rate of `pull-full`, and resumes. A failed shard is recorded and left out. It holds
+   no lock.
+2. **Score.** The live cycle's FeatureStore (`next_batch`) and the live model
+   (`frozen_model`) score each row in frame mode `delta`. That mode differs from `score`
+   in one point: it keeps rows fetched at or after the target batch's `as_of` (the
+   snapshot), at `fetch_age_days` 0. Every other feature is the one the same row gets
+   in the export, so the delta scores and the live list's scores are on one scale. The
+   lane refuses a work dir whose snapshot or target batch differs from the live run's.
+   Rows below the live list's `boundary_score` cannot enter it and are dropped.
+3. **Derive.** The live manifest rows and the kept rows merge. A URL in both keeps its
+   higher score; a tie keeps the live row. The top K in `RANK_ORDER` become a new run,
+   written by `write_run` with the live run as parent, so `deltas/` lists what changed.
+   `_MANIFEST.json` copies the live run's facts (`scope`, `k`, `model_dir`, `snapshot_at`,
+   `target_batch`, …) and adds `derived_from`, `delta_since`, `delta_rows`, `admitted`
+   and `pushed_out`. `admitted` always equals `pushed_out`.
+4. **Publish.** `load_selection`, `swap`, then `recrawl-sync`. The derived run's
+   `model_runs.cutoff_datetime` is the live run's, so the cycle does not change.
+
+**Refusals.** Every run needs one live run that is a select-full run of the cycle that
+owns now, and is not itself derived. `--publish` also needs all of these:
+
+- `delta.enabled` is true;
+- today is G − `delta.day_offset`, G the next `guard.month_days` day;
+- the time is from `delta.scan_start` to before `delta.publish_by` (09:10–14:30 UTC);
+  the publish rechecks the time after the load and drops the loaded table when late;
+- the swap freeze and the guard's month window are not active;
+- selectdb holds no loaded run that was never swapped in, because a load drops such
+  tables;
+- `admitted` is at most `delta.max_admit`.
+
+**With the refresh.** `delta` holds the shared work lock for the score, derive and
+publish steps. A refresh never takes a run with `derived_from` as its own selection
+(`refresh._model_run`). After the swap, the cycle's FOLLOW steps verify and sync the
+new live run, and the cleanup keeps it (live) and the cycle's run (prev, for a
+rollback). CLEAR deletes `work/delta` with the export.
+
+**With the rank job.** The rank job pulls crawlerdb text for the live list from
+`rank.pull_start` (15:00) on G-1, so the config refuses a `publish_by` after it when
+`day_offset` is 1. The pull and the build then use the derived list
+(`docs/TEXT_INDEX.md`).
+
+**Cost.** The 12-03 measurement: a full scan of the four tables is 7.9 session-hours,
+about 2.6 h with 3 sessions. The 12-01 backtest estimated +1.0 / +1.9 pt indexCov and
++0.3 / +0.4 pt RankCov from a swap before 15:00.
+
+**Not scheduled.** No service runs `isel delta`. A cron on Host2 must start
+`isel delta --publish` on G-1 at `delta.scan_start`. The base config and the December
+overlay keep `delta.enabled = false`.

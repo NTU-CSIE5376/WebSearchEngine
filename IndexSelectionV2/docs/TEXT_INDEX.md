@@ -190,7 +190,9 @@ same day.
   - any other error is recorded in the record's `pull` as `failed`, without an attempt,
     and is not tried again for the same list of G;
   - a build on a dataset of another list records `pull` as `skipped` with the reason.
-  A swap before `rank.build_start` changes the live run, so the job pulls again. Dec 8
+  A swap before `rank.build_start` changes the live run, so the job pulls again. The
+  delta lane (`docs/DESIGN.md` §12) swaps on G-1 before `rank.pull_start`, so the pull
+  and the build use its list, with the pages first fetched after the snapshot. Dec 8
   reads Dec 1's list, which the dataset already holds, so it does not pull.
   `--golden-day` never pulls.
 - **Which index.** From G's midnight the job pins G's index: the newest build of the
