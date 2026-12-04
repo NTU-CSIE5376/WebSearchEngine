@@ -190,9 +190,10 @@ same day.
   - any other error is recorded in the record's `pull` as `failed`, without an attempt,
     and is not tried again for the same list of G;
   - a build on a dataset of another list records `pull` as `skipped` with the reason.
-  A swap before `rank.build_start` changes the live run, so the job pulls again. Dec 8
-  reads Dec 1's list, which the dataset already holds, so it does not pull.
-  `--golden-day` never pulls.
+  A swap before `rank.build_start` changes the live run, so the job pulls again. A G
+  that reads the list of the previous G, which the dataset already holds, does not
+  pull. In December 2026 refresh swaps by G-1 15:00 (`refresh.swap_margin_min`), so the
+  pull and the build see G's final list. `--golden-day` never pulls.
 - **Which index.** From G's midnight the job pins G's index: the newest build of the
   live list that started before G. The pin is a file, `work/text_index/pins/<index>.json`,
   written under the build lock after checking that the index exists. Every build keeps
@@ -204,8 +205,9 @@ same day.
   The pin goes when G is `done` or `refused`; a `failed` G keeps it for a rerun by
   hand. Every search of G
   goes to the pinned physical index, never the alias, so a build that moves the alias
-  mid-run changes nothing. A day without a new list (Dec 8) gets a new build of the same
-  list, which holds the text the recrawl fetched since the last one.
+  mid-run changes nothing. A day without a new list, such as one whose refresh cycle
+  ended `skipped_late`, gets a new build of the same list, which holds the text the
+  recrawl fetched since the last one.
 - **Shadow.** Once the guard window ends the job counts G's batch itself and keeps the
   counts in the record: indexed as Metric reads it (a lookup URL in
   `selected_urls_current`), ranked on G's index. Shards are unknown then, so only the
@@ -273,7 +275,7 @@ same day.
   `config/text_index/host2.toml` sets it. The job owns the alias: on each G-1 it
   replaces whatever index the alias holds, a manual experiment's included; build an
   experiment under another `text_index.alias`. December 2026
-  (`config/december-2026.toml`, batches on Dec 1, 8 and 15) comes through
+  (`config/december-2026.toml`, batches and new lists on Dec 1, 8 and 15) comes through
   `deploy/compose.december-2026.yaml`, which adds the overlay to the `rank` and
   `refresh` entrypoints. Start `rank` with it before Nov 30 15:00 UTC, the Dec 1 pull and build:
   `docker compose --env-file ~/isel/compose.env -f deploy/compose.compute.yaml -f
