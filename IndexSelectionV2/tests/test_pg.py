@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from conftest import FakeConn
 
@@ -119,6 +121,14 @@ def test_full_export_statement_passes_the_gate(base_cfg):
     assert_read_only_sql(text)
     assert "yb_hash_code(url) >= 4096 AND yb_hash_code(url) < 8192" in text
     assert text.endswith("TO STDOUT (FORMAT CSV)")
+
+
+def test_a_delta_scan_statement_reads_only_rows_fetched_since_and_passes_the_gate(base_cfg):
+    since = datetime(2026, 12, 11, 10, 15, tzinfo=timezone(timedelta(hours=8)))
+    text = full_sql(base_cfg, 7, 4096, 8192, since)
+    assert_read_only_sql(text)
+    assert "last_fetch_ok >= '2026-12-11T02:15:00+00:00'::timestamptz" in text
+    assert "last_fetch_ok IS NOT NULL" not in text
 
 
 def test_io_waiters_counts_the_configured_wait_types():
