@@ -707,7 +707,8 @@ def plan(cfg: Config, now: datetime, record: RankRecord, ev: Evidence, *,
     midnight it pins G's index and waits for `measure_from`. From there it refuses,
     writes the shadow counts once, and waits until Metric has measured every row of
     the batch. Once Metric has measured, the rows, the coverage rows, the live list and
-    any saved snapshot must agree before it builds, pins or writes. A tick for a named
+    any saved snapshot must agree before it builds, pins or writes; counts that disagree
+    with the rows wait `rank.settle_min` for Metric to measure again. A tick for a named
     golden day skips the clock and the activation check, and builds if G has no index
     of the live list.
     """
@@ -752,6 +753,10 @@ def plan(cfg: Config, now: datetime, record: RankRecord, ev: Evidence, *,
                         f"its last measurement (first id {pending[0]})")
         reasons = count_mismatches(cfg, ev)
         if reasons:
+            settled = measure_from(g, cfg) + timedelta(minutes=cfg.rank.settle_min)
+            if scheduled and now < settled:
+                return Idle(f"waiting until {settled.isoformat()} for Metric to measure "
+                            "again: " + "; ".join(reasons))
             return Refuse("; ".join(reasons))
         wrong = indexed_mismatches(cfg, ev)
         if wrong:
