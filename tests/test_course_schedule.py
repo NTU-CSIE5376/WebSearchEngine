@@ -76,6 +76,18 @@ def test_the_default_crontab_keeps_its_two_golden_jobs():
     assert not [j for j in jobs if "measure_golden.py" in j]
 
 
+def test_the_default_head_job_measures_random_again_without_a_search():
+    # head replaces the URLs of the keywords it shares with random, so random's 12:00
+    # coverage row no longer counts its rows until random is measured again.
+    (head,) = [j for j in _jobs("crontab") if "--strategy head" in j]
+    create, again = head.split(" && /root/system-venv/bin/python3 measure.py ", 2)[1:]
+    assert "--create" in create and "--strategy head" in create
+    assert again.startswith("--test ") and "--create" not in again
+    assert "--strategy random --measure crawler_all" in again
+    for arg in ("--metric_db_url", "--crawler_db_url", "--select_db_url"):
+        assert arg in again
+
+
 def test_every_phase_start_has_a_cron_tick(monkeypatch, tmp_path):
     run = _runner(monkeypatch, tmp_path)
     (job,) = [j for j in _jobs("crontab.course-202612") if "run_golden.py" in j]
