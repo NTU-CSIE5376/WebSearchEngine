@@ -171,6 +171,7 @@ class World:
         self.build_error = None
         self.pulls = []            # the deadline of each pull
         self.pull_error = None
+        self.pull_complete = True
         self.on_search = None      # called with the number of searches so far
         self.search_count = 0
         self.client = textindex.OpenSearch(stub.url, 5.0, 0, 0.0)
@@ -197,13 +198,13 @@ class World:
             if self.pull_error is not None:
                 raise self.pull_error
             run = self.live and self.live.label
+            report = {"prior_run": run, "started_at": clock().isoformat(), "docs_wanted": 3,
+                      "docs_reused": 0, "docs_to_ask": 3, "docs_asked": 3, "docs_found": 2,
+                      "complete": self.pull_complete,
+                      "stop_reason": None if self.pull_complete else "deadline"}
             atomic_write_json(Path(self.cfg.text_index.crawlerdb_text_root)
-                              / textindex.PULL_RECORD,
-                              {"prior_run": run, "started_at": clock().isoformat(),
-                               "docs_wanted": 3, "docs_found": 2, "docs_kept": 0,
-                               "stopped": False})
-            return {"prior_run": run, "started_at": clock().isoformat(), "docs_wanted": 3,
-                    "docs_found": 2, "docs_kept": 0, "stopped": False}
+                              / textindex.PULL_RECORD, report)
+            return report
 
         def search(index, kw):
             self.search_count += 1
@@ -816,9 +817,9 @@ def pulling(world, tmp_path):
     return world
 
 
-def _dataset_of(w, run):
+def _dataset_of(w, run, complete=True):
     atomic_write_json(Path(w.cfg.text_index.crawlerdb_text_root) / textindex.PULL_RECORD,
-                      {"prior_run": run, "started_at": PULL.isoformat()})
+                      {"prior_run": run, "started_at": PULL.isoformat(), "complete": complete})
 
 
 def test_g_minus_1_pulls_for_the_live_list_then_builds_on_time(pulling):
@@ -909,7 +910,8 @@ def test_dry_run_reports_the_pull_without_pulling(pulling):
     _dataset_of(pulling, "run-1030")
     out = dry_run(pulling.cfg, pulling.ports(Clock(PULL)), Clock(PULL))
     assert out["would"] == "pull"
-    assert out["crawlerdb_text"] == {"dataset_run": "run-1030", "pull_due": True, "pull": None}
+    assert out["crawlerdb_text"] == {"dataset_run": "run-1030", "dataset_complete": True,
+                                     "pull_due": True, "prepull_due": False, "pull": None}
     assert pulling.pulls == []
 
 
@@ -920,3 +922,129 @@ def test_a_record_with_a_pull_round_trips_and_an_older_one_loads(pulling):
     old = record.to_json()
     del old["pull"]
     assert RankRecord.from_json(old).pull is None
+
+
+# ---------------------------------------------------------------- resumable pulls, pre-pull
+
+NEXT_G = date(2026, 12, 1)
+NEXT_PULL = datetime(2026, 11, 30, 15, 0, tzinfo=UTC)    # the next G-1 at rank.pull_start
+NEXT_BUILD = datetime(2026, 11, 30, 17, 30, tzinfo=UTC)
+FREE_DAY = datetime(2026, 11, 20, 3, 0, tzinfo=UTC)      # no guard day
+
+
+def _done(w):
+    """Runs G to its write, as the job does on G."""
+    w.tick(BUILD)
+    w.tick(MEASURE)
+    assert w.record().status is Status.DONE
+    w.metric.reads = 0
+
+
+def test_a_pull_that_stopped_early_goes_on_until_it_is_complete(pulling):
+    w = pulling
+    w.pull_complete = False
+    assert w.tick(PULL)["decision"] == "pull"
+    assert w.tick(PULL + timedelta(minutes=10))["decision"] == "pull"
+    w.pull_complete = True
+    assert w.tick(PULL + timedelta(minutes=20))["decision"] == "pull"
+    out = w.tick(PULL + timedelta(minutes=30))
+    assert out["decision"] == "idle" and "builds from" in out["why"]
+    assert w.pulls == [BUILD] * 3 and w.record().pull["complete"] is True
+
+
+def test_a_pull_still_incomplete_at_the_build_keeps_its_record(pulling):
+    w = pulling
+    w.pull_complete = False
+    w.tick(PULL)
+    w.tick(BUILD)
+    record = w.record()
+    assert len(w.builds) == 1
+    assert (record.pull["status"], record.pull["complete"], record.pull["stop_reason"]) == (
+        "done", False, "deadline")
+
+
+def test_once_g_is_done_the_job_prepulls_for_the_next_g(pulling):
+    w = pulling
+    _done(w)
+    before = w.record()
+    out = w.tick(FREE_DAY)
+    assert (out["golden_day"], out["decision"]) == (NEXT_G.isoformat(), "pull")
+    # A pre-pull ends by the next G-1's pull time and reads no metricdb.
+    assert w.pulls == [NEXT_PULL] and w.metric.reads == 0
+    assert w.record(NEXT_G).pull["status"] == "done"
+    assert w.record(NEXT_G).status is Status.PENDING and w.record() == before
+    # Complete for the live list: nothing more until the next G-1.
+    out = w.tick(FREE_DAY + timedelta(minutes=10))
+    assert out["decision"] == "idle" and "works from" in out["why"]
+    assert len(w.pulls) == 1
+
+
+def test_a_swap_on_the_next_g_minus_1_pulls_only_at_its_pull_time(pulling):
+    # The delta lane swaps a derived run in on G-1 before the pull time.
+    w = pulling
+    _done(w)
+    w.tick(FREE_DAY)
+    w.live = LiveRun("run-delta", NEXT_PULL - timedelta(hours=1, minutes=30))
+    out = w.tick(NEXT_PULL - timedelta(minutes=30))
+    assert out["decision"] == "idle" and len(w.pulls) == 1
+    out = w.tick(NEXT_PULL)
+    assert out["decision"] == "pull" and w.pulls[-1] == NEXT_BUILD
+    assert w.record(NEXT_G).pull["run"] == "run-delta"
+
+
+@pytest.mark.parametrize("case", ["guard_day", "just_activated", "no_activation",
+                                  "dataset_complete", "prepull_off", "g_pending"])
+def test_no_prepull(pulling, case):
+    w = pulling
+    now = FREE_DAY
+    if case != "g_pending":
+        _done(w)
+    if case == "guard_day":
+        now = MEASURE + timedelta(hours=1)
+    elif case == "just_activated":
+        w.live = LiveRun("run-1120", FREE_DAY - timedelta(hours=2))
+    elif case == "no_activation":
+        w.live = LiveRun("run-1120", None)
+    elif case == "dataset_complete":
+        _dataset_of(w, LIVE.label)
+    elif case == "prepull_off":
+        w.cfg = replace(w.cfg, "rank", prepull=False)
+    out = w.tick(now)
+    assert w.pulls == []
+    # The job moves on to the next G only when G is final and pre-pulls are on.
+    stays = case in ("g_pending", "prepull_off")
+    assert out["golden_day"] == (G if stays else NEXT_G).isoformat()
+
+
+def test_a_failed_prepull_is_not_retried_for_the_same_list(pulling):
+    w = pulling
+    _done(w)
+    w.pull_error = textindex.TextIndexError("dims/split_hosts.parquet is missing")
+    w.tick(FREE_DAY)
+    record = w.record(NEXT_G)
+    assert (record.pull["status"], record.attempts) == ("failed", 0)
+    w.tick(FREE_DAY + timedelta(minutes=10))
+    assert len(w.pulls) == 1
+    # A new list is pulled again.
+    w.pull_error = None
+    w.live = LiveRun("run-1120", FREE_DAY - timedelta(hours=7))
+    w.tick(FREE_DAY + timedelta(minutes=20))
+    assert len(w.pulls) == 2 and w.record(NEXT_G).pull["run"] == "run-1120"
+
+
+def test_a_prepull_that_cannot_run_defers_without_an_attempt(pulling):
+    from isel.crawlerdbtext import ReadWindowClosed
+
+    w = pulling
+    _done(w)
+    w.pull_error = ReadWindowClosed("no lookup fits")
+    out = w.tick(FREE_DAY)
+    assert out["decision"] == "idle" and out["why"].startswith("deferred")
+    assert w.record(NEXT_G).attempts == 0 and w.record(NEXT_G).pull is None
+
+
+def test_dry_run_after_g_reports_the_prepull(pulling):
+    _done(pulling)
+    out = dry_run(pulling.cfg, pulling.ports(Clock(FREE_DAY)), Clock(FREE_DAY))
+    assert (out["golden_day"], out["would"]) == (NEXT_G.isoformat(), "pull")
+    assert out["crawlerdb_text"]["prepull_due"] is True and pulling.pulls == []

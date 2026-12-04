@@ -459,13 +459,19 @@ class ReadOnlySession:
         self._now = now
         # Set after construction: the guard probes load through this session.
         self.guard: ReadGuard | None = None
+        # Seconds statements waited on the pacer and the guard before they were sent.
+        self.admit_s = 0.0
 
     def _admit(self, deadline: datetime | None = None) -> None:
-        self._pacer.wait()
-        if self.guard is not None:
-            self.guard.wait(self.timeout_s or 0, deadline)
-        else:
-            _check_deadline(self._now(), self.timeout_s or 0, deadline)
+        start = time.monotonic()
+        try:
+            self._pacer.wait()
+            if self.guard is not None:
+                self.guard.wait(self.timeout_s or 0, deadline)
+            else:
+                _check_deadline(self._now(), self.timeout_s or 0, deadline)
+        finally:
+            self.admit_s += time.monotonic() - start
 
     def io_waiters(self) -> int:
         """Active backends of other applications waiting on IO (not guarded)."""
@@ -536,10 +542,12 @@ def _open(cfg: Config, dsn_env: str, app_suffix: str, session: Mapping[str, str]
     return read_only
 
 
-def open_crawlerdb(cfg: Config) -> ReadOnlySession:
+def open_crawlerdb(cfg: Config, min_interval_s: float | None = None) -> ReadOnlySession:
+    """Opens crawlerdb paced by `min_interval_s`, or `pull.min_interval_s` without one."""
     c = cfg.crawlerdb
-    return _open(cfg, c.dsn_env, "crawler", c.session, c.connect_timeout_s,
-                 cfg.pull.min_interval_s, c.io_wait_types)
+    interval = cfg.pull.min_interval_s if min_interval_s is None else min_interval_s
+    return _open(cfg, c.dsn_env, "crawler", c.session, c.connect_timeout_s, interval,
+                 c.io_wait_types)
 
 
 def open_metricdb(cfg: Config) -> ReadOnlySession:
