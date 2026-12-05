@@ -535,8 +535,8 @@ isel delta --publish                   # also load, swap and recrawl-sync, insid
 The steps:
 
 1. **Scan.** `pull_full` reads every crawlerdb row with `last_fetch_ok >= since` into
-   `work/delta/run=<live>/export`. `since` is the live run's `snapshot_at`, the export's
-   `started_at`. The scan uses `delta.connections` sessions, the read guard and the byte
+   `work/delta/run=<live>/scan=<UTC day>/export`. `since` is the live run's
+   `snapshot_at`, the export's `started_at`. The scan uses `delta.connections` sessions, the read guard and the byte
    rate of `pull-full`, and resumes. A failed shard is recorded and left out. It holds
    no lock.
 2. **Score.** The live cycle's FeatureStore (`next_batch`) and the live model
@@ -558,7 +558,7 @@ The steps:
 **Refusals.** Every run needs one live run that is a select-full run of the cycle that
 owns now, and is not itself derived. `--publish` also needs all of these:
 
-- `delta.enabled` is true;
+- `delta.mode` is "publish";
 - today is G − `delta.day_offset`, G the next `guard.month_days` day;
 - the time is from `delta.scan_start` to before `delta.publish_by` (09:10–14:30 UTC);
   the publish rechecks the time after the load and drops the loaded table when late;
@@ -582,6 +582,25 @@ rollback). CLEAR deletes `work/delta` with the export.
 about 2.6 h with 3 sessions. The 12-01 backtest estimated +1.0 / +1.9 pt indexCov and
 +0.3 / +0.4 pt RankCov from a swap before 15:00.
 
-**Not scheduled.** No service runs `isel delta`. A cron on Host2 must start
-`isel delta --publish` on G-1 at `delta.scan_start`. The base config and the December
-overlay keep `delta.enabled = false`.
+**Scans.** A scan goes to `work/delta/run=<live>/scan=<UTC day>`: a rerun the same day
+resumes it, a run on a later day scans again, because an older scan misses the pages
+fetched since. The derived run stays in the scan's `selection` until every check passes;
+only then it moves to `full/selection` and loads. A run refused after that moves to the
+scan's `rejected`, so no later select-full takes it as its parent.
+
+**The service.** `isel delta --loop` (compose service `delta`, profile `delta`) ticks
+every `delta.poll_s` and runs the lane once per golden day G, on G − `delta.day_offset`
+from `delta.scan_start`, as `delta.mode` says:
+
+| `delta.mode` | What the loop does on G-1 |
+|---|---|
+| `off` (base config) | nothing |
+| `dry_run` (December overlay) | scans, scores and writes the derived run under the scan; no database |
+| `publish` | also loads, swaps and syncs the recrawl, before `delta.publish_by` |
+
+Its record of G is `work/delta_state/<G>.json` (outside `work/delta`, which a refresh
+CLEAR deletes); `isel delta --status` prints them. A run that ends is `done`, a refusal
+is `refused`; neither runs again for G. A busy work lock or a lost connection defers to
+the next tick, which resumes the scan; any other error counts an attempt, `failed` at
+`delta.max_attempts`. A record still pending at `delta.publish_by` is `failed` and the
+live list stays. If the live run is already a delta run, the record is `done`.

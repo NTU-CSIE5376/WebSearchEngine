@@ -96,6 +96,20 @@ services:
       OPENBLAS_NUM_THREADS: "1"         # the parent loads numpy through pyarrow and idles
                                         # for days; OpenBLAS would start 64 threads
 
+  # The delta lane (docs/DESIGN.md §12): on G-1 from delta.scan_start it scans the pages
+  # fetched since the live snapshot, scores them with the live model and, as delta.mode
+  # says, writes a derived run (dry_run) or swaps it in and syncs the recrawl (publish).
+  # Its records live in /work/delta_state; it idles while delta.mode is "off".
+  #   docker compose ... --profile delta up -d delta
+  #   docker compose ... run --rm isel delta --status
+  delta:
+    extends: {service: isel}
+    profiles: [delta]
+    command: ["delta", "--loop"]
+    restart: unless-stopped             # a rerun the same day resumes the scan
+    environment:
+      OPENBLAS_NUM_THREADS: "1"
+
   # Full-text index (docs/TEXT_INDEX.md). Like the crawler API, OpenSearch listens on
   # 127.0.0.1 only and has no security plugin: any Host2 user can reach it, and a lost
   # index is rebuilt from the text Parquet. Its data shares /data with the crawler; run

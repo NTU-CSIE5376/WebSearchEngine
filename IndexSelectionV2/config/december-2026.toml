@@ -21,3 +21,8 @@ swap_freeze_window = ["00:00", "16:00"]  # the Dec 1 list, rebuilt into a newer 
 start_days_before = 4                    # swap ~G-4 evening: ~3 days of recrawl before
                                          # the G-1 index build. No batch falls in the two
                                          # extra days, so training loses nothing
+
+[delta]
+mode = "dry_run"                         # Dec 7: a shadow run on the Dec 1 list, no swap.
+                                         # Set "publish" for Dec 14 (G-1 of Dec 15) only
+                                         # once the Dec 8 shadow checks out
