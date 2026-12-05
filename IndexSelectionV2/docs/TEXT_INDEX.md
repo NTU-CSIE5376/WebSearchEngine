@@ -52,23 +52,42 @@ Local engine: `OS_HEAP=3g docker compose -f deploy/compose.opensearch.yaml up -d
   rank first, and writes `doc_id`, `title` and `anchor` to Parquet under
   `crawlerdb_text_root`. One row per doc that has a title or an anchor; the anchor is cut
   to `crawlerdb_anchor_chars`.
+  - A run is incremental. The dataset's rows of the docs it wants are kept, whatever list
+    they were pulled for, in `reused.parquet`; only the wanted docs without a row are
+    asked (`docs_to_ask`). A `doc_id` is fixed by the canonical URL, so rows carry over
+    from one list to the next, such as from a full list to the delta lane's derived run.
+    The rows of docs that left the list or got text of their own go. A doc crawlerdb
+    had nothing for has no row, so the next run of another list asks it again. A run
+    that stops early writes those docs to `unfound/ids.parquet` in the dataset, and the
+    next run of the same list skips them (`docs_skipped`), so resumed runs never ask a
+    doc twice and always reach the end. A kept row is never refreshed: to pull every doc
+    again, delete the dataset root.
   - Every statement is `SELECT url, title, anchor_text FROM url_state_current_NNN WHERE
     url = ANY(%s)` with at most `crawlerdb_text_chunk` URLs: one primary-key read of one
-    shard table. It goes through the read-only gate, the pacer (`pull.min_interval_s`)
-    and the read guard, on one connection with the `[crawlerdb.session]` settings. A URL
-    is asked in each of its candidate shards. Nothing is written to crawlerdb.
+    shard table. It goes through the read-only gate, the pacer
+    (`crawlerdb_text_min_interval_s`) and the read guard, on one connection with the
+    `[crawlerdb.session]` settings, except `statement_timeout`: each lookup runs under
+    `crawlerdb_text_statement_timeout_s` (30 s), so the guard admits lookups until about
+    :57:30 instead of :56 at the session's 120 s. A URL is asked in each of its candidate
+    shards; `urls_sent` against `docs_asked` shows how often. Such a doc counts as asked,
+    and can go to `unfound/`, only once its lookups in every candidate shard were sent.
+    Nothing is written to
+    crawlerdb. On 2026-12-04 a lookup of 2,000 URLs took 0.13-0.49 s (median about
+    0.26 s) on the course cluster, alone or three at once, so at a 0.5 s interval the
+    pacer, not the cluster, sets the pace.
   - A run writes its files beside the dataset and puts them in its place at the end, by
     two renames: the dataset becomes `<root>.old`, the new files become `<root>`, and
     `.old` is deleted. A build that finds only `.old`, after a run died between the two
-    renames, reads it; the next run moves it back first. A rerun replaces the dataset,
-    and a failed run leaves the old one. A run holds the build lock
+    renames, reads it; the next run moves it back first. A failed run leaves the old
+    dataset. A run holds the build lock
     (`text_index/build.lock`), so it never runs beside a build or another run: the later
     one fails with `LockBusy`. It holds the work lock shared while it reads
     `dims/split_hosts.parquet`, which a refresh step rewrites, and not during the
     lookups, so a refresh step waits for it only that long.
   - A run writes its report into the new dataset as `_PULL.json` before the renames, so
     the record always describes the rows beside it: `prior_run` (the live run whose list
-    it read), `started_at`, `finished_at`, the counts and `stopped`. A build reads it
+    it read), `started_at`, `finished_at`, the counts, `complete` and `stop_reason`. A
+    build reads it
     under the build lock and records it as `crawlerdb_text_run`. A dataset without one,
     such as one pulled before records, belongs to no run.
   - The lookups end by `crawlerdb_text_max_minutes` after the first one, which comes
@@ -76,14 +95,16 @@ Local engine: `OS_HEAP=3g docker compose -f deploy/compose.opensearch.yaml up -d
     rank job's `rank.build_start`). The deadline goes into the read guard: it sends a
     lookup only if the lookup ends by then at its full statement timeout, and it raises
     `ReadDeadline` instead of sleeping through a closed window or pausing on IO load past
-    it. The docs not asked yet stay out, and the report says `stopped`, so a run never
-    sleeps through a golden day or into the rank build. A run stopped before its first
-    lookup fails with `ReadWindowClosed`
-    and leaves the old dataset. A stopped run keeps the old dataset's rows of the wanted
-    docs it found nothing for (`docs_kept`), so it never holds less than before.
-    `host2.toml` sets 150 minutes; 0 means no limit. The report counts the docs wanted
-    and found, those with a title and with an anchor, the queries, the seconds of the
-    lookups and of the run.
+    it. A lookup cut by its statement timeout or a lost connection ends them too. The
+    rows found so far are kept, and the report says `complete` false with the
+    `stop_reason` (`deadline`, `statement_timeout` or `connection_lost`), so a run never
+    sleeps through a golden day or into the rank build and the next run asks only the
+    rest. A run stopped before its first lookup leaves the old dataset: by the read
+    windows with `ReadWindowClosed`, otherwise with the error. `host2.toml` sets 150
+    minutes; 0 means no limit. The report counts the docs wanted, reused, to ask, asked
+    and found, those with a title and with an anchor, the queries and URLs sent, the
+    seconds of the lookups, of the pacer and guard waits (`admit_seconds`) and of the
+    run.
   - The build joins the dataset onto the docs without text and fills `title` and the
     field `anchor`. A doc with text of its own never takes crawlerdb text. A title or
     an anchor on more than `crawlerdb_text_max_docs` of these docs is dropped, each on its
@@ -170,7 +191,8 @@ without a new list. The index is ready before the batch appears, so G's counts e
 same day.
 
 - **When.** On G-1 from `rank.pull_start` (15:00 UTC) the job pulls crawlerdb text
-  (`text-index-crawlerdb-text`) unless the dataset's pull record names the live run. From
+  (`text-index-crawlerdb-text`) unless the dataset's pull record says it holds all of the
+  live list (`prior_run` is the live run and `complete`). From
   `rank.build_start` (17:30) it builds the index from the recrawl text of the live list,
   unless the newest build already holds that list and started in this window. No build
   starts after `rank.build_latest` (23:00). G pins a build that started before G and
@@ -179,17 +201,34 @@ same day.
   was killed with its container, and one after a swap that landed during the first
   build. A second build from 23:00 ends around 03:20. Before G it reads no metricdb. From the end of G's guard window
   (`guard.month_window`) the batch is complete; the job works on G until the next G's
-  `rank.pull_start`.
-- **The pull.** The dataset goes stale at every swap: the docs new on the list have no
-  rows. The 11-15 trial asked 11.5M docs in 71 minutes of lookups, and the hourly closed
-  windows add about 12 minutes an hour, so 2.5 h leaves room. A pull stops at
-  `rank.build_start`, its last lookup included, and keeps what it found. The text only adds words to docs without
-  text, so a build on an older dataset is still right, and the pull never stops it:
+  `rank.pull_start`, or until G's record is final.
+- **The pre-pull.** Once G's record is final, a scheduled tick works on the next G's
+  record (`rank.prepull`). Until that G-1's `rank.pull_start` it only pulls: on a day
+  that is not a `guard.month_days` day, when the dataset does not hold all of the live
+  list and the live run has been active `rank.prepull_after_h` (6 h), so the recrawl has
+  given text to part of a new list first. A pre-pull ends by the next G-1's
+  `rank.pull_start`, reads no metricdb and records its outcome in the next G's `pull`.
+  These ticks read only the live run and the dataset's pull record, and an error in
+  them is logged and never counts an attempt, so days of pre-pull ticks cannot fail
+  the next G. A pre-pull that raises is recorded as `prepull_failed`: the next one of
+  the same list waits `rank.prepull_after_h`, and G-1's pull runs all the same.
+  G-1 then asks only for what changed since: the docs a later swap added, such as the
+  delta lane's derived run swapped in on G-1, and the docs crawlerdb had nothing for.
+- **The pull.** At a swap the docs new on the list have no rows; the pull keeps the rows
+  of docs still wanted and asks only for the rest. On 12-01 a pull from scratch wanted
+  31.9M docs and asked 72 % of them in its 150 minutes (11,545 lookups, 0.74 s each with
+  the hourly windows), so a full list cannot be pulled on G-1 alone; the pre-pull does
+  it days before. A pull stops at `rank.build_start`, its last lookup included, keeps
+  what it found and is due again at the next tick until it is `complete`. The text only
+  adds words to docs without text, so a build on an older dataset is still right, and
+  the pull never stops it:
   - a held work or build lock, a lost connection or the read windows defer to the next
     tick, without an attempt, until `rank.build_start`;
-  - any other error is recorded in the record's `pull` as `failed`, without an attempt,
-    and is not tried again for the same list of G;
-  - a build on a dataset of another list records `pull` as `skipped` with the reason.
+  - any other error on G-1 is recorded in the record's `pull` as `failed`, without an
+    attempt, and is not tried again for the same list of G;
+  - a build on a dataset of another list, with no pull of the live list, records `pull`
+    as `skipped` with the reason; a pull of the live list that stopped early keeps its
+    `done` record with `complete` false.
   A swap before `rank.build_start` changes the live run, so the job pulls again. A G
   that reads the list of the previous G, which the dataset already holds, does not
   pull. In December 2026 refresh swaps by G-1 15:00 (`refresh.swap_margin_min`), so the
@@ -1020,7 +1059,7 @@ Choices and limits:
        `crawlerdb_text_docs` in its report.
 
     Expected load: the command sends one statement at most once per
-    `pull.min_interval_s` (0.5 s), and the read guard holds it during the closed read
+    `crawlerdb_text_min_interval_s` (0.5 s), and the read guard holds it during the closed read
     windows. The 11-15 trial above took 71 minutes of lookups;
   - the gain of the decoded URL words (`url_words`) on a golden batch. It is not
     measured yet. In batch 20, 888 of 15,328 pairs have a URL with a non-ASCII escape

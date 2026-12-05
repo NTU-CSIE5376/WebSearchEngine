@@ -401,13 +401,22 @@ crawlerdb_text_max_minutes = 0.0         # end the lookups this long after the f
                                          # guard admits no lookup that could end later, at
                                          # its full statement timeout; 0 = no limit.
                                          # Host-specific (host2.toml)
+crawlerdb_text_min_interval_s = 0.5      # gap between the starts of two lookups; a lookup
+                                         # of 2,000 URLs takes 0.13-0.49 s (YB, 2026-12-04)
+crawlerdb_text_statement_timeout_s = 30  # a lookup's statement_timeout; the read guard
+                                         # admits a lookup only if it can end before the
+                                         # hourly window at this timeout
 
 [rank]                                   # `isel rank --loop`: the rank rate of each
                                          # guard.month_days batch G, written into G's
                                          # coverage rows; docs/TEXT_INDEX.md
 pull_start = "15:00"                     # G-1: crawlerdb text for the live list is pulled
-                                         # from here, unless the dataset already holds it;
-                                         # a pull stops at build_start (~70 min, 150 max)
+                                         # from here, unless the dataset already holds all
+                                         # of it; a pull stops at build_start
+prepull = true                           # after G is final, pull the live list for the next
+                                         # G before its G-1, so G-1 asks only what is new
+prepull_after_h = 6.0                    # the live run must be active this long first, so
+                                         # the recrawl has given text to part of the list
 build_start = "17:30"                    # G-1: the index of the live list is built from
 build_latest = "23:00"                   # here. G pins a build that started before G, and
                                          # ranks from G's guard window end: a 64M build

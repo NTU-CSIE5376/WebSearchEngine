@@ -189,7 +189,10 @@ def test_crawlerdb_text_reads_the_title_and_anchor_of_the_docs_without_text(cfg,
                   crawlerdb_text_root=str(tmp_path / "crawlerdb_text"), crawlerdb_text_chunk=2)
     session = _session(cfg)
     try:
+        # The lookups run under the pull's own statement timeout, as `run_pull` sets it.
+        session.set_statement_timeout(cfg.text_index.crawlerdb_text_statement_timeout_s)
         report = pull_crawlerdb_text(cfg, session, router, tmp_path / "text")
+        rows = sorted(f.name for f in (tmp_path / "crawlerdb_text").glob("*.parquet"))
         again = pull_crawlerdb_text(cfg, session, router, tmp_path / "text")
         plan = "\n".join(row[0] for row in session.fetchall(
             f"EXPLAIN {lookup_sql(cfg, first)}", ([vinegary, waiting],)))
@@ -206,11 +209,16 @@ def test_crawlerdb_text_reads_the_title_and_anchor_of_the_docs_without_text(cfg,
                            ("vinegary " * 100)[:cfg.text_index.crawlerdb_anchor_chars]),
         doc_id[waiting]: ("Not migrated yet", None),
         doc_id[tokyo]: (None, "\u6771\u4eac")}
-    assert {k: report[k] for k in ("docs_wanted", "docs_found", "with_title", "with_anchor",
-                                   "stopped")} == {
-        "docs_wanted": 4, "docs_found": 3, "with_title": 2, "with_anchor": 2, "stopped": False}
-    timings = {"seconds": 0, "lookup_seconds": 0, "started_at": 0, "finished_at": 0}
-    assert {**again, **timings} == {**report, **timings}
+    assert {k: report[k] for k in ("docs_wanted", "docs_reused", "docs_asked", "docs_found",
+                                   "with_title", "with_anchor", "complete")} == {
+        "docs_wanted": 4, "docs_reused": 0, "docs_asked": 4, "docs_found": 3, "with_title": 2,
+        "with_anchor": 2, "complete": True}
+    assert rows == ["part-00000.parquet"]
+    # The rerun keeps the three rows and asks crawlerdb only for the doc it had nothing for.
+    assert {k: again[k] for k in ("docs_wanted", "docs_reused", "docs_to_ask", "docs_asked",
+                                  "docs_found", "queries", "complete")} == {
+        "docs_wanted": 4, "docs_reused": 3, "docs_to_ask": 1, "docs_asked": 1, "docs_found": 0,
+        "queries": 1, "complete": True}
     assert read_pull_record(tmp_path / "crawlerdb_text") == again
     assert kept == len(stored)
     assert "Index Scan" in plan and "crawlerdb_text_" in plan and "Seq Scan" not in plan, plan

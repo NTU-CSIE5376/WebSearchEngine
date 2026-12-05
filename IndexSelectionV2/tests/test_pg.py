@@ -157,3 +157,24 @@ def test_pacer_spaces_statements():
 def test_id_ranges():
     assert _ids("0-2,7,5-5") == [0, 1, 2, 5, 7]
     assert _ids(None) is None
+
+
+def test_admit_seconds_count_the_waits_before_statements(monkeypatch):
+    ticks = iter([0.0, 0.0, 10.0, 12.5])
+    monkeypatch.setattr("isel.pg.time.monotonic", lambda: next(ticks))
+    session = ReadOnlySession(FakeConn({"SELECT": [(1,)]}))
+    session.fetchall("SELECT 1")
+    session.fetchall("SELECT 2")
+    assert session.admit_s == 2.5
+
+
+@pytest.mark.parametrize(("interval", "expected"), [(None, 0.5), (0.1, 0.1)])
+def test_open_crawlerdb_paces_by_the_given_interval(base_cfg, monkeypatch, interval,
+                                                    expected):
+    from isel import pg
+
+    monkeypatch.setenv(base_cfg.crawlerdb.dsn_env, "postgresql://reader@db/crawlerdb")
+    monkeypatch.setattr(pg, "connect", lambda *a, **kw: FakeConn())
+    session = (pg.open_crawlerdb(base_cfg) if interval is None
+               else pg.open_crawlerdb(base_cfg, interval))
+    assert session._pacer._interval == expected
