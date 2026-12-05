@@ -114,11 +114,13 @@ def pull_dims(cfg: Config, session: ReadOnlySession, out_dir: Path) -> dict[str,
             "pending": sum(r[1] is None for r in rows)}
 
 
-def full_sql(cfg: Config, shard: int, lo: int, hi: int) -> str:
-    """One COPY over hash codes [lo, hi) of a shard."""
+def full_sql(cfg: Config, shard: int, lo: int, hi: int, since: datetime | None = None) -> str:
+    """One COPY over hash codes [lo, hi) of a shard; with `since`, only rows fetched from it."""
     keys = f"yb_hash_code(url) >= {int(lo)} AND yb_hash_code(url) < {int(hi)}"
+    fetched = ("last_fetch_ok IS NOT NULL" if since is None
+               else f"last_fetch_ok >= '{since.astimezone(UTC).isoformat()}'::timestamptz")
     return (f"COPY (SELECT {_select_list(cfg, FULL_COLUMNS)} FROM {_table_name(cfg, shard)} "
-            f"WHERE {keys} AND last_fetch_ok IS NOT NULL) TO STDOUT (FORMAT CSV)")
+            f"WHERE {keys} AND {fetched}) TO STDOUT (FORMAT CSV)")
 
 
 def _csv_table(data: bytes | bytearray, shard: int) -> pa.Table:
@@ -166,7 +168,7 @@ def _copy_chunk(cfg: Config, session: ReadOnlySession, sql: str, shard: int) -> 
 
 
 def _export_file(cfg: Config, session: ReadOnlySession, final: Path, shard: int,
-                 lo: int, hi: int, rate: ByteRate) -> int:
+                 lo: int, hi: int, rate: ByteRate, since: datetime | None) -> int:
     """Streams keys [lo, hi) of one shard into `final`, one COPY per chunk.
 
     A worker thread parses and writes each chunk while the next COPY streams;
@@ -181,7 +183,7 @@ def _export_file(cfg: Config, session: ReadOnlySession, final: Path, shard: int,
         pending = None
         for c_lo in range(lo, hi, span):
             c_hi = min(c_lo + span, hi)
-            data = _copy_chunk(cfg, session, full_sql(cfg, shard, c_lo, c_hi), shard)
+            data = _copy_chunk(cfg, session, full_sql(cfg, shard, c_lo, c_hi, since), shard)
             read += len(data)
             rate.wait(len(data))
             if pending is not None:
@@ -196,7 +198,7 @@ def _export_file(cfg: Config, session: ReadOnlySession, final: Path, shard: int,
 
 
 def _export_shard(cfg: Config, session: ReadOnlySession, out_dir: Path, shard: int,
-                  rate: ByteRate) -> int:
+                  rate: ByteRate, since: datetime | None) -> int:
     """Exports a shard as files of `chunks_per_file` chunks; skips done files."""
     span = _chunk_span(cfg) * cfg.full.chunks_per_file
     shard_dir = out_dir / f"shard={shard:03d}"
@@ -208,13 +210,13 @@ def _export_shard(cfg: Config, session: ReadOnlySession, out_dir: Path, shard: i
             rows += pq.ParquetFile(final).metadata.num_rows
             continue
         _check_disk(cfg, out_dir)
-        rows += _export_file(cfg, session, final, shard, f_lo, f_hi, rate)
+        rows += _export_file(cfg, session, final, shard, f_lo, f_hi, rate, since)
     return rows
 
 
 def pull_full(cfg: Config, sessions: Sequence[ReadOnlySession], out_dir: Path,
               shards: Iterable[int] | None = None, now: datetime | None = None,
-              rate: ByteRate | None = None) -> dict[str, Any]:
+              rate: ByteRate | None = None, since: datetime | None = None) -> dict[str, Any]:
     """Exports every crawled row into `shard=NNN/part-<lo>-<hi>.parquet`, resumably.
 
     Each session takes whole shards from a shared queue and keeps its own read
@@ -229,16 +231,20 @@ def pull_full(cfg: Config, sessions: Sequence[ReadOnlySession], out_dir: Path,
     `finished_at` is set once every configured shard is done. The pool filter
     `last_fetch_ok < as_of` drops rows fetched after the sample's S0, so a later
     export still scores consistently.
+
+    With `since`, only rows fetched at or after it are read: the delta lane's scan
+    (`isel.delta`). `since` is part of the recorded layout, like the chunk layout.
     """
     now = now or datetime.now(UTC)
     rate = rate or ByteRate(cfg.full.max_mb_s * 1e6)
     out_dir.mkdir(parents=True, exist_ok=True)
     meta_path = out_dir / "_meta.json"
     meta = read_json(meta_path) or {}
-    layout = {"hash_chunks": cfg.full.hash_chunks, "chunks_per_file": cfg.full.chunks_per_file}
+    layout = {"hash_chunks": cfg.full.hash_chunks, "chunks_per_file": cfg.full.chunks_per_file,
+              "since": since and since.astimezone(UTC).isoformat()}
     if meta and any(meta.get(k) != v for k, v in layout.items()):
-        raise RuntimeError("the existing export used a different full.hash_chunks or "
-                           "full.chunks_per_file; finish it with the same config")
+        raise RuntimeError("the existing export used a different full.hash_chunks, "
+                           "full.chunks_per_file or since; finish it with the same ones")
     if "started_at" not in meta:
         meta.update(layout, started_at=now.isoformat())
     done = set(meta.get("shards_done", []))
@@ -262,7 +268,7 @@ def pull_full(cfg: Config, sessions: Sequence[ReadOnlySession], out_dir: Path,
         key = str(shard)
         start = time.monotonic()
         try:
-            rows = _export_shard(cfg, session, out_dir, shard, rate)
+            rows = _export_shard(cfg, session, out_dir, shard, rate, since)
         except _RETRYABLE as exc:
             with lock:
                 failed[key] = type(exc).__name__

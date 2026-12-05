@@ -221,6 +221,20 @@ def test_plan_syncs_again_when_the_live_run_changed(cfg, w):
         S.SYNC, w.ends_at)
 
 
+DELTA_LIVE = DbRun(3, "d1", "live", CUTOFF)    # isel.delta keeps the cycle's cutoff
+
+
+def test_plan_follows_a_delta_run_swapped_in_after_the_cycle_run(cfg, w):
+    ev = evidence_through(S.SWAP, db_run=DbRun(2, "r1", "retired", CUTOFF), live=DELTA_LIVE,
+                          prev="r1", selection=frozenset({"r1", "d1"}))
+    # The cycle's own verify and sync were for r1: the delta run is verified and synced.
+    synced = dc_replace(VERIFIED, synced_run_id=NEW_LIVE.id)
+    assert plan(w, ev, synced, _at(11, 30, 13, 40), cfg.refresh) == Run(S.VERIFY, w.ends_at)
+    done = Outcome(G, verify=VerifyRecord("d1", 9, {"head": 0.5}), synced_run_id=3)
+    # Cleanup keeps the delta run (live) and the cycle's run (prev, for a rollback).
+    assert plan(w, ev, done, _at(11, 30, 13, 40), cfg.refresh) == Finish(Status.DONE)
+
+
 @pytest.mark.parametrize("over", [
     {"sample": True},                                   # a sample without the export
     {"model": Path("/work/models/m1")},                 # a model without its inputs
@@ -386,6 +400,24 @@ def test_disk_a_run_without_its_manifest_file_is_selected_again_and_cleaned(cfg,
 def test_disk_a_finished_run_goes_to_publish(cfg, db):
     build_disk(cfg.work_dir, S.SELECTION)
     assert next_step(cfg).step is S.PUBLISH
+
+
+def test_disk_a_newer_delta_run_is_not_the_cycle_run(cfg, db):
+    model = build_disk(cfg.work_dir, S.SELECTION)
+    atomic_write_json(cfg.work_dir / "full" / "selection" / "run=r2" / "_MANIFEST.json",
+                      {"scope": "full", "model_dir": str(model), "k": 64_000_000,
+                       "rows": 64_000_000, "derived_from": "r1"})
+    ev = refresh.observe(cfg, window(G, cfg))
+    assert ev.run == "r1" and ev.selection == {"r1", "r2"}
+
+
+def test_the_clear_step_deletes_the_delta_lane_with_the_export(cfg, w):
+    work = cfg.work_dir
+    build_disk(work, S.SELECTION, started="2026-11-14T03:00:00+00:00")
+    atomic_write_json(work / "delta" / "run=r0" / "export" / "_meta.json", {})
+    refresh._clear(Job(cfg, w, evidence_through(None), utcnow))
+    assert not (work / "delta").exists() and not (work / "full" / "export").exists()
+    assert (work / "full" / "selection" / "run=r1").exists()
 
 
 # ---------------------------------------------------------------- outcome
@@ -667,7 +699,7 @@ def test_every_command_decides_whether_it_needs_the_work_lock():
     assert {name for name, c in COMMANDS.items() if not c.work} == {
         "check-config", "report", "verify-live", "recrawl-plan", "recrawl-archive",
         "text-index-build", "text-index-crawlerdb-text", "text-index-eval",
-        "validate-manifest", "refresh", "rank"}
+        "validate-manifest", "refresh", "rank", "delta"}
 
 
 def test_refresh_needs_exactly_one_mode(cli_config, capsys):

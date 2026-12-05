@@ -402,6 +402,23 @@ crawlerdb_text_max_minutes = 0.0         # end the lookups this long after the f
                                          # its full statement timeout; 0 = no limit.
                                          # Host-specific (host2.toml)
 
+[delta]                                  # `isel delta`: on G - day_offset, score the pages
+                                         # fetched since the live run's snapshot with the
+                                         # live model and swap in a list with the best of
+                                         # them; docs/DESIGN.md §12
+mode = "off"                             # off | dry_run | publish: what `isel delta --loop`
+                                         # does on G-1; a manual --publish needs "publish",
+                                         # a manual --dry-run always runs
+day_offset = 1                           # publish only on G-1, G = the next guard.month_days day
+scan_start = "09:10"                     # --publish starts no scan before this (UTC) ...
+publish_by = "14:30"                     # ... and loads and swaps nothing after this: the
+                                         # rank job pulls the live list from rank.pull_start
+connections = 3                          # crawlerdb sessions of the scan (~2.6 h at 3, 12-03)
+max_admit = 8000000                      # --publish refuses a run that adds more pages
+poll_s = 300.0                           # `isel delta --loop`: seconds between ticks
+max_attempts = 2                         # failed ticks of one G before its record is failed;
+                                         # an outage (lock, lost connection) is no attempt
+
 [rank]                                   # `isel rank --loop`: the rank rate of each
                                          # guard.month_days batch G, written into G's
                                          # coverage rows; docs/TEXT_INDEX.md

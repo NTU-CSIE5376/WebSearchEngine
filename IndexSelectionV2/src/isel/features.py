@@ -417,9 +417,12 @@ class FeatureStore:
                 other pool sample rows at rate `dataset.neg_rate`, never an
                 aggregate row, ordered by (url, shard) because LightGBM bagging
                 picks rows by position; "score" keeps every crawl row in the pool
-                (after `load_chunk`).
+                (after `load_chunk`); "delta" keeps every crawl row fetched at all,
+                so rows fetched after the batch's as-of time score as of that time
+                (`isel.delta`). A row's `fetch_age_days` is never below 0: a delta
+                row scores as if it was fetched at the as-of time.
         """
-        if mode not in ("eval", "train", "score"):
+        if mode not in ("eval", "train", "score", "delta"):
             raise ValueError(f"unknown mode {mode!r}")
         order = "ORDER BY c.url, c.shard" if mode == "train" else ""
         b = self.batch(batch_id)
@@ -429,7 +432,9 @@ class FeatureStore:
         keep = {"eval": "(l.url IS NOT NULL OR c.is_sample)",
                 "train": f"NOT c.in_agg AND (l.url IS NOT NULL OR (c.is_sample AND "
                          f"md5_number_lower(c.url || {salt}) % 1000000 < {ppm}))",
-                "score": "true"}[mode]
+                "score": "true", "delta": "true"}[mode]
+        pool = ("c.last_fetch_ok IS NOT NULL" if mode == "delta"
+                else f"c.last_fetch_ok < {_ts(b.as_of)}")
         rate = self.agg_rate
         # Every row counts in its own domain: aggregate rows through expo_*, others by `own`.
         n_dkey = "(coalesce(ds.n, 0) + c.own)"
@@ -445,7 +450,7 @@ WITH base AS (
     CASE WHEN c.in_agg THEN 0 ELSE 1 END AS own, {self._own_weight_sql(batch_id)} AS own_w
   FROM crawl c
   LEFT JOIN (SELECT * FROM label_urls WHERE batch_id = {batch_id}) l ON l.url = c.url
-  WHERE c.last_fetch_ok < {_ts(b.as_of)} AND {keep}
+  WHERE {pool} AND {keep}
 ), g AS (
   SELECT ex, g, hb FROM glob_stats WHERE batch_id = {batch_id}
 ),
@@ -476,7 +481,8 @@ s1 AS (
 SELECT c.url, c.shard, c.h, c.dkey, c.is_sample, c.in_agg, c.label::INT AS label,
   c.in_head, c.in_random, c.url_score, c.source,
   {self._static_sql()},
-  date_diff('second', c.last_fetch_ok, {_ts(b.as_of)}) / 86400.0 AS fetch_age_days,
+  greatest(date_diff('second', c.last_fetch_ok, {_ts(b.as_of)}), 0) / 86400.0
+    AS fetch_age_days,
   (ln(1 + c.inlink_count_approx)::{EXACT} * {n_dkey} - coalesce(ds.sum_li, 0)
    - c.own * coalesce(ln(1 + c.inlink_count_approx), 0)::{EXACT})::DOUBLE
    / nullif({n_dkey}, 0) AS rel_inlinks,

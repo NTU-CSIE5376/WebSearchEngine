@@ -186,8 +186,9 @@ def _delta(side: str, other: str) -> str:
 
 
 def write_run(cfg: Config, con: duckdb.DuckDBPyConnection, rows_sql: str, selection_dir: Path,
-              run_id: str, extra_meta: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Writes one run plus deltas against the newest complete run; returns its meta.
+              run_id: str, extra_meta: Mapping[str, Any] | None = None,
+              parent_dir: Path | None = None) -> dict[str, Any]:
+    """Writes one run plus deltas against its parent run; returns its meta.
 
     Args:
         cfg: Config; `manifest` sets the shards, the version and the canonicalize pool.
@@ -197,12 +198,13 @@ def write_run(cfg: Config, con: duckdb.DuckDBPyConnection, rows_sql: str, select
         selection_dir: Directory holding this scope's runs.
         run_id: The new run's id.
         extra_meta: Run facts copied into `_MANIFEST.json`.
+        parent_dir: The parent run; by default the newest complete run of `selection_dir`.
 
     Raises:
         ManifestError: If the run exists, URLs repeat, a row lacks routing
             columns, or two canonical URLs share a doc_id.
     """
-    parent = latest_run(selection_dir)
+    parent = parent_dir or latest_run(selection_dir)
     out = selection_dir / f"run={run_id}"
     if out.exists():
         raise ManifestError(f"{out} already exists")

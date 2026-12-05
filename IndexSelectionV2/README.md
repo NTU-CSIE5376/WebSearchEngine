@@ -45,6 +45,7 @@ flowchart LR
 | Select | `score-full`, `select-full` | the export, the model | the 64M-URL manifest |
 | Publish | `migrate-selectdb`, `publish`, `swap`, `verify-live` | the manifest | selectdb :5445 only |
 | Refresh | `refresh --loop` (service), `refresh --status` | all of the above | a new live list before every golden day, then `recrawl-sync` |
+| Delta | `delta --loop` (service), `delta --dry-run`, `delta --publish`, `delta --status` | the live run, crawlerdb rows fetched since its snapshot | on G-1, the live list with the best new pages swapped in (`delta.mode`), then `recrawl-sync` |
 
 The opt-in `refresh` service runs these steps for every golden day (the 1st and 16th).
 It checks that each step did its job, publishes the new list and swaps it before the

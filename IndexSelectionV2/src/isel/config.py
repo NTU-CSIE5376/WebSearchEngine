@@ -221,6 +221,20 @@ class RankCfg:
 
 
 @dataclass(frozen=True)
+class DeltaCfg:
+    """`isel delta`: pages fetched after the live snapshot, added to the live list on G-1."""
+
+    mode: str                    # DELTA_MODES: what `isel delta --loop` does on G-1
+    day_offset: int
+    scan_start: str
+    publish_by: str
+    connections: int
+    max_admit: int
+    poll_s: float
+    max_attempts: int
+
+
+@dataclass(frozen=True)
 class RecrawlCfg:
     api_url: str
     api_timeout_s: float
@@ -318,6 +332,7 @@ class Config:
     schedule: ScheduleCfg
     refresh: RefreshCfg
     rank: RankCfg
+    delta: DeltaCfg
     recrawl: RecrawlCfg
     text_index: TextIndexCfg
 
@@ -343,6 +358,8 @@ LGBM_THREAD_ALIASES = ("n_jobs", "nthread", "nthreads", "num_thread")
 CSV_SESSION = {"datestyle": "ISO", "extra_float_digits": "1", "client_encoding": "UTF8"}
 QUERY_TYPES = ("combined_fields", "most_fields", "best_fields")
 PRIOR_SCORE_MODES = ("total", "multiply")
+# off: the loop idles; dry_run: it writes a run under work/delta only; publish: it swaps.
+DELTA_MODES = ("off", "dry_run", "publish")
 # OpenSearch index names are lowercase; the physical indices add "-<utc id>".
 INDEX_ALIAS_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
@@ -533,6 +550,7 @@ def _validate(cfg: Config) -> None:
     _validate_selectdb(cfg, need)
     _validate_refresh(cfg, need)
     _validate_rank(cfg, need)
+    _validate_delta(cfg, need)
     _validate_recrawl(cfg, need)
     _validate_text_index(cfg, need)
 
@@ -725,6 +743,22 @@ def _validate_rank(cfg: Config, need: Any) -> None:
          "rank.teams shard ranges must not overlap")
     need(timeout_seconds(r.session) <= cfg.guard.timeout_cap_s,
          "rank.session.statement_timeout must not exceed guard.timeout_cap_s")
+
+
+def _validate_delta(cfg: Config, need: Any) -> None:
+    d = cfg.delta
+    need(d.day_offset >= 1, "delta.day_offset must be >= 1")
+    need(hhmm_minutes(d.scan_start) < hhmm_minutes(d.publish_by) < 24 * 60,
+         "delta.scan_start must come before delta.publish_by within the day")
+    # On G-1 the rank job pulls crawlerdb text for the live list from rank.pull_start.
+    need(d.day_offset > 1 or hhmm_minutes(d.publish_by) <= hhmm_minutes(cfg.rank.pull_start),
+         "delta.publish_by must not be after rank.pull_start on G-1")
+    need(d.connections >= 1, "delta.connections must be >= 1")
+    need(0 < d.max_admit <= cfg.eval.k_headline,
+         "delta.max_admit must be in (0, eval.k_headline]")
+    need(d.mode in DELTA_MODES, f"delta.mode must be one of {DELTA_MODES}")
+    need(d.poll_s > 0 and d.max_attempts >= 1,
+         "delta.poll_s must be > 0 and delta.max_attempts >= 1")
 
 
 def load_config(paths: Sequence[str | Path]) -> Config:

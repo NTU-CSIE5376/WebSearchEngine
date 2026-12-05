@@ -190,8 +190,12 @@ same day.
   - any other error is recorded in the record's `pull` as `failed`, without an attempt,
     and is not tried again for the same list of G;
   - a build on a dataset of another list records `pull` as `skipped` with the reason.
-  A swap before `rank.build_start` changes the live run, so the job pulls again. Dec 8
-  reads Dec 1's list, which the dataset already holds, so it does not pull.
+  A swap before `rank.build_start` changes the live run, so the job pulls again. The
+  delta lane (`docs/DESIGN.md` §12) swaps on G-1 before `rank.pull_start`, so the pull
+  and the build use its list, with the pages first fetched after the snapshot. Dec 8
+  reads Dec 1's list, which the dataset already holds, so it does not pull, unless a
+  delta swap on Dec 7 (`delta.mode = "publish"`) changed the live run: then it pulls
+  for the derived list. The December overlay only dry-runs the lane on Dec 7.
   `--golden-day` never pulls.
 - **Which index.** From G's midnight the job pins G's index: the newest build of the
   live list that started before G. The pin is a file, `work/text_index/pins/<index>.json`,
