@@ -254,7 +254,7 @@ def test_g_is_picked_from_its_pull_start_on(base_cfg):
     assert pick_golden_day(datetime(2026, 11, 30, 14, 59, tzinfo=UTC), base_cfg) == G
 
 
-def test_december_ranks_dec_8_without_a_refresh_cycle(base_cfg):
+def test_december_ranks_every_batch_day(base_cfg):
     cfg = load_config([BASE, DECEMBER])
     dec8 = date(2026, 12, 8)
     assert pick_golden_day(datetime(2026, 12, 7, 15, 0, tzinfo=UTC), cfg) == dec8
@@ -277,7 +277,7 @@ def test_g_minus_1_builds_without_reading_metricdb(world):
 @pytest.mark.parametrize("index, builds", [
     ("fresh", 0),          # the live list, built in G-1's window
     ("other_run", 1),      # another list
-    ("before_window", 1),  # the live list, built before G-1's window (Dec 8 after Dec 1)
+    ("before_window", 1),  # the live list, built before G-1's window (no new list)
     ("none", 1),
 ])
 def test_builds_unless_the_newest_build_is_the_live_list_from_this_window(world, index, builds):
@@ -839,7 +839,7 @@ def test_g_minus_1_pulls_for_the_live_list_then_builds_on_time(pulling):
 
 
 @pytest.mark.parametrize("dataset_run, pulls", [
-    (LIVE.label, 0),     # pulled for the live list already (Dec 8 reads Dec 1's list)
+    (LIVE.label, 0),     # pulled for the live list already (no new list)
     ("run-1030", 1),     # the list before the swap
     (None, 1),           # no pull record: a dataset pulled by hand before records
 ])
