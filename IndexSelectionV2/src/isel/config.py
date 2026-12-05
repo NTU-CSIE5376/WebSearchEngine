@@ -224,12 +224,14 @@ class RankCfg:
 class DeltaCfg:
     """`isel delta`: pages fetched after the live snapshot, added to the live list on G-1."""
 
-    enabled: bool
+    mode: str                    # DELTA_MODES: what `isel delta --loop` does on G-1
     day_offset: int
     scan_start: str
     publish_by: str
     connections: int
     max_admit: int
+    poll_s: float
+    max_attempts: int
 
 
 @dataclass(frozen=True)
@@ -356,6 +358,8 @@ LGBM_THREAD_ALIASES = ("n_jobs", "nthread", "nthreads", "num_thread")
 CSV_SESSION = {"datestyle": "ISO", "extra_float_digits": "1", "client_encoding": "UTF8"}
 QUERY_TYPES = ("combined_fields", "most_fields", "best_fields")
 PRIOR_SCORE_MODES = ("total", "multiply")
+# off: the loop idles; dry_run: it writes a run under work/delta only; publish: it swaps.
+DELTA_MODES = ("off", "dry_run", "publish")
 # OpenSearch index names are lowercase; the physical indices add "-<utc id>".
 INDEX_ALIAS_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
@@ -752,6 +756,9 @@ def _validate_delta(cfg: Config, need: Any) -> None:
     need(d.connections >= 1, "delta.connections must be >= 1")
     need(0 < d.max_admit <= cfg.eval.k_headline,
          "delta.max_admit must be in (0, eval.k_headline]")
+    need(d.mode in DELTA_MODES, f"delta.mode must be one of {DELTA_MODES}")
+    need(d.poll_s > 0 and d.max_attempts >= 1,
+         "delta.poll_s must be > 0 and delta.max_attempts >= 1")
 
 
 def load_config(paths: Sequence[str | Path]) -> Config:

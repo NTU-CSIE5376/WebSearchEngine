@@ -5,7 +5,7 @@ first fetched after it hold many golden URLs (docs/DESIGN.md §12). `isel delta`
 only those pages and keeps the best K of the live list and them:
 
 1. scan: `pull.pull_full` with `since`, the live run's `snapshot_at` by default, into
-   `work/delta/run=<live>/export`. A shard that fails is recorded and left out; the
+   `work/delta/run=<live>/scan=<UTC day>/export`. A shard that fails is recorded and left out; the
    other shards still count.
 2. score: the live cycle's FeatureStore and model in frame mode "delta", so a page
    fetched after the snapshot scores as if fetched at it (`fetch_age_days` 0) and every
@@ -20,26 +20,35 @@ only those pages and keeps the best K of the live list and them:
 
 The derived run has its own label, so recrawl, the rank job's pull and build, and
 Metric follow it as they follow any swap; its `cutoff_datetime` is the live run's, so
-the cycle stays the same. `--dry-run` writes the derived run under
-`work/delta/run=<live>/selection` and writes no database.
+the cycle stays the same. `--dry-run` writes the derived run under the scan's
+`selection` and writes no database.
+
+`isel delta --loop` (the `delta` service) runs the lane once per golden day on G-1, as
+`delta.mode` says: "dry_run" writes the run only, "publish" swaps it in (`tick`).
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import os
+import signal
+import time
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import pyarrow as pa
 
 from isel.config import Config, hhmm_minutes
 from isel.io import (
+    LockBusy,
     atomic_write_json,
     code_version,
+    file_lock,
     open_duckdb,
     read_json,
     sql_str,
@@ -116,7 +125,7 @@ def refusals(cfg: Config, now: datetime, live: Live, *, publish: bool,
     """Why the lane must not run on `live` now; empty if it may.
 
     Every run needs a select-full live run of the cycle that owns `now`, not derived
-    already. `publish` adds the clock: `delta.enabled`, the day G - `delta.day_offset`
+    already. `publish` adds the clock: `delta.mode` "publish", the day G - `delta.day_offset`
     for the next `guard.month_days` day G, not before `delta.scan_start`, not at or
     after `delta.publish_by`, outside the swap freeze and the guard's month window.
     `admitted` (known after the derive) must not exceed `delta.max_admit`, and
@@ -136,8 +145,8 @@ def refusals(cfg: Config, now: datetime, live: Live, *, publish: bool,
                    f"{start.isoformat()}, cutoff {live.cutoff_at})")
     if not publish:
         return out
-    if not d.enabled:
-        out.append("delta.enabled is false")
+    if d.mode != "publish":
+        out.append(f"delta.mode is {d.mode!r}, not 'publish'")
     target = golden_day_after(now.date(), cfg)
     day = target - timedelta(days=d.day_offset)
     if now.date() != day:
@@ -277,7 +286,8 @@ def derive_run(cfg: Config, work_dir: Path, live: Live, out: Path, selection_dir
                 UNION ALL
                 SELECT url, crawl_shard, domain_id, score, NULL::VARCHAR[], 0 FROM fresh)
               QUALIFY row_number() OVER (PARTITION BY url
-                                         ORDER BY score DESC, on_live DESC) = 1)
+                                         ORDER BY score DESC, on_live DESC,
+                                                  crawl_shard ASC) = 1)
             ORDER BY {RANK_ORDER} LIMIT {k}""")
         admitted, pushed_out = con.execute(
             "SELECT (SELECT count(*) FROM derived ANTI JOIN live_rows USING (url)), "
@@ -309,13 +319,16 @@ def unswapped_runs(conn: Any) -> int:
     return int(n)
 
 
-def publish_delta(cfg: Config, live: Live, run_dir: Path,
+def publish_delta(cfg: Config, live: Live, run_dir: Path, out: Path,
                   clock: Callable[[], datetime] = lambda: datetime.now(UTC)
                   ) -> dict[str, Any]:
-    """Loads the derived run, swaps it in before `delta.publish_by`, syncs the recrawl.
+    """Moves the derived run into `full/selection`, loads it, swaps it in, syncs the recrawl.
 
-    A load or a swap that ends past `delta.publish_by`, or a refused swap, drops the
-    loaded table again, so the live list stays the one it was.
+    The run stays in the scan's `selection` until every check passes, so a refused run
+    never becomes the parent of a later select-full run. A load, a recheck or a swap
+    that fails drops the loaded table and moves the run to `out/rejected`. The recheck
+    of `delta.publish_by` comes after the load; the swap's own retries may still end
+    a few minutes past it, before `rank.pull_start`.
 
     Raises:
         DeltaRefused: If a check fails before the swap; the live list is unchanged.
@@ -325,54 +338,209 @@ def publish_delta(cfg: Config, live: Live, run_dir: Path,
     from isel.selectdb import admin
 
     meta = read_json(run_dir / "_MANIFEST.json")
+    target = cfg.work_dir / "full" / "selection" / run_dir.name
     with admin(cfg) as conn:
         _check(cfg, clock(), live, publish=True, admitted=meta["admitted"],
                unswapped=unswapped_runs(conn))
-        loaded = load_selection(cfg, conn, run_dir, cfg.work_dir)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(run_dir, target)
         try:
-            _check(cfg, clock(), live, publish=True)
-            swapped = swap(cfg, conn, loaded["db_run_id"], now=clock)
-            if not swapped["swapped"]:
-                raise DeltaRefused(f"the swap was refused: {swapped['reason']}")
+            loaded = load_selection(cfg, conn, target, cfg.work_dir)
+            try:
+                _check(cfg, clock(), live, publish=True)
+                swapped = swap(cfg, conn, loaded["db_run_id"], now=clock)
+                if not swapped["swapped"]:
+                    raise DeltaRefused(f"the swap was refused: {swapped['reason']}")
+            except BaseException:
+                _drop_unswapped(conn)
+                raise
         except BaseException:
-            _drop_unswapped(conn)
+            rejected = out / "rejected"
+            rejected.mkdir(parents=True, exist_ok=True)
+            os.replace(target, rejected / target.name)
             raise
     with admin(cfg, ready=True) as conn:
         synced = sync(cfg, conn, now=clock)
-    return {"db_run_id": loaded["db_run_id"], "load": loaded, "swap": swapped,
-            "sync": synced}
+    return {"db_run_id": loaded["db_run_id"], "run_dir": str(target), "load": loaded,
+            "swap": swapped, "sync": synced}
 
 
 # ---------------------------------------------------------------- the command
+
+
+def scan_dir(cfg: Config, label: str, day: date) -> Path:
+    """The scan of live run `label` started on `day`: a rerun that day resumes it.
+
+    A scan of an earlier day misses the pages fetched since, so it is never reused.
+    """
+    return delta_dir(cfg, label) / f"scan={day.isoformat()}"
+
+
+def _same_since(out: Path, since: datetime) -> None:
+    exported = read_json(out / "export" / "_meta.json") or {}
+    want = since.astimezone(UTC).isoformat()
+    if exported and exported.get("since") != want:
+        raise DeltaRefused(f"{out} holds a scan since {exported.get('since')}, not {want}; "
+                           "move it away")
 
 
 def run_delta(cfg: Config, *, publish: bool, since: datetime | None = None,
               clock: Callable[[], datetime] = lambda: datetime.now(UTC)) -> dict[str, Any]:
     """`isel delta`: scan, score, derive; with `publish`, load, swap and sync.
 
-    The scan holds no lock: it reads crawlerdb into the delta dir only. Scoring, the
-    derive and the publish read what a refresh step rebuilds, so they hold the work
-    lock shared.
+    The scan goes to `scan_dir` for today. It holds no lock: it reads crawlerdb into
+    the delta dir only. Scoring, the derive and the publish read what a refresh step
+    rebuilds, so they hold the work lock shared.
 
     Raises:
         DeltaRefused: If a refusal holds (`refusals`); nothing was published.
+        LockBusy: If a refresh step holds the work lock after the scan; a rerun the
+            same day resumes the scan.
     """
     from isel.refresh import work_lock
 
     live = read_live(cfg)
-    _check(cfg, clock(), live, publish=publish)
+    now = utc(clock())
+    _check(cfg, now, live, publish=publish)
     since = since or datetime.fromisoformat(live.meta["snapshot_at"])
-    out = delta_dir(cfg, live.label)
+    out = scan_dir(cfg, live.label, now.date())
+    _same_since(out, since)
     scan = pull_delta(cfg, since, out, now=clock)
     with work_lock(cfg, exclusive=False):
         scoring = score_delta(cfg, cfg.work_dir, live.meta, out)
-        selection = (cfg.work_dir / "full" / "selection") if publish else out / "selection"
-        meta = derive_run(cfg, cfg.work_dir, live, out, selection)
+        meta = derive_run(cfg, cfg.work_dir, live, out, out / "selection")
+        run_dir = out / "selection" / f"run={meta['run_id']}"
         report = {"live_run": live.label, "since": since.isoformat(), "scan": scan,
                   "score": scoring, "run_id": meta["run_id"], "admitted": meta["admitted"],
                   "pushed_out": meta["pushed_out"], "boundary_score": meta["boundary_score"],
-                  "run_dir": str(selection / f"run={meta['run_id']}")}
+                  "run_dir": str(run_dir)}
         if publish:
-            report["publish"] = publish_delta(cfg, live, selection / f"run={meta['run_id']}",
-                                              clock)
+            report["publish"] = publish_delta(cfg, live, run_dir, out, clock)
+            report["run_dir"] = report["publish"]["run_dir"]
     return report
+
+
+# ---------------------------------------------------------------- the loop
+
+# Outside DELTA_DIR, which a refresh CLEAR deletes: one record per golden day G.
+STATE_DIR = "delta_state"
+PENDING, DONE, REFUSED, FAILED = "pending", "done", "refused", "failed"
+TERMINAL = frozenset({DONE, REFUSED, FAILED})
+
+
+def state_path(cfg: Config, golden_day: date) -> Path:
+    return cfg.work_dir / STATE_DIR / f"{golden_day.isoformat()}.json"
+
+
+def read_state(cfg: Config, golden_day: date) -> dict[str, Any]:
+    return read_json(state_path(cfg, golden_day)) or {
+        "golden_day": golden_day.isoformat(), "status": PENDING, "attempts": 0}
+
+
+def _outage(exc: BaseException) -> bool:
+    """True for an outage a later tick may get past: it uses up no attempt."""
+    from isel.pg import connection_lost
+
+    return isinstance(exc, LockBusy) or connection_lost(exc)
+
+
+def tick(cfg: Config, clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+         run: Callable[..., dict[str, Any]] = run_delta) -> dict[str, Any]:
+    """One round of `isel delta --loop`: on G - `delta.day_offset`, runs the lane once.
+
+    It idles while `delta.mode` is "off", outside [`scan_start`, `publish_by`) of that
+    day, and once G's record is final. Otherwise it runs `run_delta`, publishing only in
+    mode "publish": success is `done`, a refusal `refused`; an outage defers to the next
+    tick and any other error counts an attempt, `failed` at `delta.max_attempts`. A
+    record still pending at `publish_by` is `failed`: the live list stays.
+    """
+    d, now = cfg.delta, utc(clock())
+    g = golden_day_after(now.date(), cfg)
+    day = g - timedelta(days=d.day_offset)
+    start, end = _at(day, d.scan_start), _at(day, d.publish_by)
+    out: dict[str, Any] = {"golden_day": g.isoformat(), "delta_day": day.isoformat(),
+                           "mode": d.mode}
+    if d.mode == "off":
+        return {**out, "decision": "idle", "why": "delta.mode is off"}
+    if now < start:
+        return {**out, "decision": "idle", "why": f"works from {start.isoformat()}"}
+    try:
+        with file_lock(cfg.work_dir / STATE_DIR / "lock"):
+            record = read_state(cfg, g)
+            if record["status"] in TERMINAL:
+                return {**out, "decision": "idle",
+                        "why": f"the record of {g} is {record['status']}"}
+            if now >= end:
+                if "started_at" not in record:
+                    return {**out, "decision": "idle",
+                            "why": f"no tick ran before {end.isoformat()}"}
+                record.update(status=FAILED, finished_at=now.isoformat(),
+                              reason=f"not done by delta.publish_by {end.isoformat()}: "
+                                     f"{record.get('reason')}")
+                atomic_write_json(state_path(cfg, g), record)
+                return {**out, "decision": "failed", "why": record["reason"]}
+            record.setdefault("started_at", now.isoformat())
+            record["mode"] = d.mode
+            decision = _run(cfg, record, clock, run)
+            atomic_write_json(state_path(cfg, g), record)
+    except LockBusy:
+        return {**out, "decision": "idle", "why": "another delta tick holds the lock"}
+    return {**out, "decision": decision, "status": record["status"],
+            "why": record.get("reason")}
+
+
+def _run(cfg: Config, record: dict[str, Any], clock: Callable[[], datetime],
+         run: Callable[..., dict[str, Any]]) -> str:
+    """Runs the lane for `record`, updating it in place; returns the decision."""
+    try:
+        live = read_live(cfg)
+        record["live_run"] = live.label
+        if "derived_from" in live.meta:
+            record.update(status=DONE, reason=f"the live run {live.label} is a delta run "
+                          f"already (of {live.meta['derived_from']})")
+            return "done"
+        report = run(cfg, publish=cfg.delta.mode == "publish", clock=clock)
+    except DeltaRefused as exc:
+        record.update(status=REFUSED, reason=str(exc))
+        return "refused"
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+        if _outage(exc):
+            log.warning("delta tick deferred: %s", reason)
+            record["reason"] = f"deferred: {reason}"
+            return "deferred"
+        log.exception("delta tick failed")
+        attempts = int(record.get("attempts", 0)) + 1
+        record.update(attempts=attempts, reason=reason,
+                      status=FAILED if attempts >= cfg.delta.max_attempts else PENDING)
+        return f"attempt {attempts} failed"
+    record.update(status=DONE, reason=None, run_id=report["run_id"],
+                  finished_at=utc(clock()).isoformat(), report=report)
+    return "published" if "publish" in report else "dry_run"
+
+
+def status(cfg: Config) -> list[dict[str, Any]]:
+    """Every golden day's record of the loop, oldest first."""
+    folder = cfg.work_dir / STATE_DIR
+    return [read_json(p) for p in sorted(folder.glob("*.json"))] if folder.exists() else []
+
+
+def _exit_on_sigterm(signum: int, frame: Any) -> None:
+    raise SystemExit(0)
+
+
+def run_loop(cfg: Config, clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+             sleep: Callable[[float], None] = time.sleep) -> NoReturn:
+    """Ticks every `delta.poll_s`, printing one JSON line per tick.
+
+    SIGTERM becomes SystemExit; any other exception in a tick is logged and retried.
+    """
+    signal.signal(signal.SIGTERM, _exit_on_sigterm)
+    while True:
+        try:
+            result = tick(cfg, clock)
+        except Exception:
+            log.exception("delta tick failed")
+        else:
+            print(json.dumps(result, sort_keys=True, default=str), flush=True)
+        sleep(cfg.delta.poll_s)

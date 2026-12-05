@@ -173,14 +173,22 @@ def test_a_dry_run_scans_from_the_live_snapshot_and_writes_under_the_delta_dir(
     clock = lambda: datetime(2026, 5, 21, 10, tzinfo=UTC)   # noqa: E731
     report = run_delta(cfg, publish=False, clock=clock)
     assert scans == [SNAPSHOT]
-    run_dir = delta.delta_dir(cfg, label) / "selection" / f"run={report['run_id']}"
+    scan = delta.delta_dir(cfg, label) / "scan=2026-05-21"
+    run_dir = scan / "selection" / f"run={report['run_id']}"
     assert report["run_dir"] == str(run_dir)
     assert read_json(run_dir / "_MANIFEST.json")["rows"] == K
     assert not (work / "full" / "selection" / f"run={report['run_id']}").exists()
-    # The base config publishes nothing: delta.enabled is false and 05-21 is not G-1.
-    with pytest.raises(delta.DeltaRefused, match=r"delta\.enabled is false"):
+    # The base config publishes nothing: delta.mode is off and 05-21 is not G-1.
+    with pytest.raises(delta.DeltaRefused, match=r"delta\.mode is 'off'"):
         run_delta(cfg, publish=True, clock=clock)
     assert len(scans) == 1
+    # Another scan since a different time cannot resume today's.
+    with pytest.raises(delta.DeltaRefused, match="holds a scan since"):
+        run_delta(cfg, publish=False, since=SNAPSHOT + timedelta(hours=1), clock=clock)
+    # A run on a later day scans again: an older scan misses the pages fetched since.
+    run_delta(cfg, publish=False, clock=lambda: datetime(2026, 5, 22, 10, tzinfo=UTC))
+    assert len(scans) == 2
+    assert (delta.delta_dir(cfg, label) / "scan=2026-05-22" / "export").is_dir()
 
 
 # ---------------------------------------------------------------- refusals
@@ -192,7 +200,7 @@ CUTOFF = datetime(2026, 12, 11, 3, tzinfo=UTC)       # the Dec 15 cycle starts 1
 @pytest.fixture
 def dec_cfg():
     cfg = load_config([BASE, DECEMBER])
-    return replace(cfg, "delta", enabled=True)
+    return replace(cfg, "delta", mode="publish")
 
 
 def _december_live(**over):
@@ -215,7 +223,7 @@ def test_the_lane_publishes_on_g_minus_one_between_scan_start_and_publish_by(dec
     (_at(14, 9, 9), {}, {}, {}, "starts no scan before 2026-12-14T09:10"),
     (_at(14, 14, 30), {}, {}, {}, "publishes nothing from 2026-12-14T14:30"),
     (_at(13, 10), {}, {}, {}, "publishes on 2026-12-14 for golden day 2026-12-15"),
-    (_at(14, 10), {"enabled": False}, {}, {}, "delta.enabled is false"),
+    (_at(14, 10), {"mode": "dry_run"}, {}, {}, "delta.mode is 'dry_run'"),
     (_at(14, 10), {}, {"cutoff_at": datetime(2026, 11, 27, 3, tzinfo=UTC)}, {},
      "is not this cycle's"),
     (_at(14, 10), {}, {"cutoff_at": None}, {}, "is not this cycle's"),
@@ -240,7 +248,7 @@ def test_a_dry_run_needs_only_a_select_full_live_run_of_this_cycle(dec_cfg):
     # Dec 8: the Dec 1 list is live and Dec 1's cycle owns Dec 7 (no list for Dec 8).
     dec1 = _december_live(cutoff_at=datetime(2026, 11, 27, 3, tzinfo=UTC))
     assert refusals(dec_cfg, _at(7, 9, 10), dec1, publish=False) == []
-    assert refusals(replace(dec_cfg, "delta", enabled=False), _at(13, 2), _december_live(),
+    assert refusals(replace(dec_cfg, "delta", mode="off"), _at(13, 2), _december_live(),
                     publish=False) == []
     assert refusals(dec_cfg, _at(14, 10), dec1, publish=False) != []
 
@@ -252,3 +260,130 @@ def test_the_cli_refuses_since_without_dry_run(tmp_path, capsys):
         main(["--config", str(BASE), "delta", "--publish", "--since", "2026-12-11T00:00:00Z"])
     with pytest.raises(SystemExit, match="needs a time zone"):
         main(["--config", str(BASE), "delta", "--dry-run", "--since", "2026-12-11T00:00:00"])
+
+
+def test_the_cli_reports_a_busy_work_lock_and_that_a_rerun_resumes(monkeypatch):
+    from isel.cli import main
+    from isel.io import LockBusy
+
+    def busy(cfg, **kw):
+        raise LockBusy("another process holds /work/refresh/lock")
+
+    monkeypatch.setattr(delta, "run_delta", busy)
+    with pytest.raises(SystemExit, match="same day's scan resumes"):
+        main(["--config", str(BASE), "delta", "--dry-run"])
+
+
+# ---------------------------------------------------------------- the loop
+
+
+class Lane:
+    """A fake `run_delta` and live run for the loop; `fail` raises once per item."""
+
+    def __init__(self, monkeypatch, live=None, fail=()):
+        self.calls, self.fail = [], list(fail)
+        monkeypatch.setattr(delta, "read_live", lambda cfg: live or _december_live())
+
+    def __call__(self, cfg, *, publish, clock):
+        self.calls.append((clock(), publish))
+        if self.fail:
+            raise self.fail.pop(0)
+        report = {"run_id": f"d{len(self.calls)}", "admitted": 5}
+        return {**report, "publish": {"swap": {"swapped": True}}} if publish else report
+
+
+@pytest.fixture
+def loop_cfg(dec_cfg, tmp_path):
+    return replace(dec_cfg, "run", work_dir=str(tmp_path))
+
+
+def test_loop_publishes_once_on_g_minus_1(loop_cfg, monkeypatch):
+    lane = Lane(monkeypatch)
+    ticks = [delta.tick(loop_cfg, lambda at=at: at, run=lane)
+             for at in (_at(13, 23), _at(14, 9), _at(14, 9, 10), _at(14, 9, 20), _at(14, 14, 31))]
+    assert [t["decision"] for t in ticks] == ["idle", "idle", "published", "idle", "idle"]
+    assert ticks[1]["why"] == "works from 2026-12-14T09:10:00+00:00"
+    assert {t["golden_day"] for t in ticks} == {"2026-12-15"}
+    assert lane.calls == [(_at(14, 9, 10), True)]
+    record = delta.read_state(loop_cfg, _at(15, 0).date())
+    assert (record["status"], record["run_id"], record["live_run"]) == ("done", "d1", "r7")
+    assert delta.status(loop_cfg) == [record]
+
+
+def test_loop_in_dry_run_mode_writes_no_database(loop_cfg, monkeypatch):
+    lane = Lane(monkeypatch)
+    cfg = replace(loop_cfg, "delta", mode="dry_run")
+    assert delta.tick(cfg, lambda: _at(14, 10), run=lane)["decision"] == "dry_run"
+    assert lane.calls == [(_at(14, 10), False)]
+
+
+def test_loop_idles_while_off(loop_cfg, monkeypatch):
+    lane = Lane(monkeypatch)
+    cfg = replace(loop_cfg, "delta", mode="off")
+    assert delta.tick(cfg, lambda: _at(14, 10), run=lane)["why"] == "delta.mode is off"
+    assert lane.calls == [] and delta.status(cfg) == []
+
+
+def test_loop_defers_an_outage_and_resumes_at_the_next_tick(loop_cfg, monkeypatch):
+    from isel.io import LockBusy
+
+    lane = Lane(monkeypatch, fail=[LockBusy("another process holds the work lock")])
+    first = delta.tick(loop_cfg, lambda: _at(14, 12), run=lane)
+    assert (first["decision"], first["status"]) == ("deferred", "pending")
+    assert delta.read_state(loop_cfg, _at(15, 0).date())["attempts"] == 0
+    assert delta.tick(loop_cfg, lambda: _at(14, 12, 5), run=lane)["decision"] == "published"
+
+
+def test_loop_records_a_refusal_and_does_not_try_again(loop_cfg, monkeypatch):
+    lane = Lane(monkeypatch, fail=[delta.DeltaRefused("4 pages more than delta.max_admit")])
+    assert delta.tick(loop_cfg, lambda: _at(14, 10), run=lane)["status"] == "refused"
+    assert delta.tick(loop_cfg, lambda: _at(14, 10, 5), run=lane)["decision"] == "idle"
+    assert len(lane.calls) == 1
+
+
+def test_loop_fails_after_max_attempts(loop_cfg, monkeypatch):
+    lane = Lane(monkeypatch, fail=[RuntimeError("boom"), RuntimeError("boom")])
+    assert delta.tick(loop_cfg, lambda: _at(14, 10), run=lane)["status"] == "pending"
+    assert delta.tick(loop_cfg, lambda: _at(14, 10, 5), run=lane)["status"] == "failed"
+    assert delta.tick(loop_cfg, lambda: _at(14, 10, 10), run=lane)["decision"] == "idle"
+    assert len(lane.calls) == 2
+
+
+def test_loop_fails_a_record_still_pending_at_publish_by(loop_cfg, monkeypatch):
+    from isel.io import LockBusy
+
+    lane = Lane(monkeypatch, fail=[LockBusy("busy")])
+    delta.tick(loop_cfg, lambda: _at(14, 14), run=lane)
+    late = delta.tick(loop_cfg, lambda: _at(14, 14, 30), run=lane)
+    assert late["decision"] == "failed" and "not done by delta.publish_by" in late["why"]
+    assert len(lane.calls) == 1
+
+
+def test_loop_takes_a_live_delta_run_as_done(loop_cfg, monkeypatch):
+    lane = Lane(monkeypatch, live=_december_live(meta={"derived_from": "r6"}))
+    assert delta.tick(loop_cfg, lambda: _at(14, 10), run=lane)["status"] == "done"
+    assert lane.calls == []
+
+
+def test_run_loop_prints_a_tick_and_survives_an_error(loop_cfg, monkeypatch, capsys):
+    results = iter([RuntimeError("selectdb down"), {"decision": "idle"}])
+
+    def tick(cfg, clock):
+        result = next(results)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    sleeps = []
+
+    def sleep(s):
+        sleeps.append(s)
+        if len(sleeps) == 2:
+            raise SystemExit(0)
+
+    monkeypatch.setattr(delta, "tick", tick)
+    monkeypatch.setattr(delta.signal, "signal", lambda *a: None)
+    with pytest.raises(SystemExit):
+        delta.run_loop(loop_cfg, sleep=sleep)
+    assert sleeps == [300.0, 300.0]
+    assert capsys.readouterr().out.strip() == '{"decision": "idle"}'

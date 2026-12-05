@@ -92,6 +92,9 @@ def test_base_config_loads(base_cfg):
     # The rank job pulls the live list's crawlerdb text from 15:00 on G-1.
     ("[delta]\npublish_by = '15:01'\n", "must not be after rank.pull_start"),
     ("[delta]\nconnections = 0\n", r"delta\.connections must be >= 1"),
+    ("[delta]\nmode = 'on'\n", r"delta\.mode must be one of"),
+    ("[delta]\npoll_s = 0\n", r"delta\.poll_s must be > 0"),
+    ("[delta]\nmax_attempts = 0\n", r"delta\.max_attempts >= 1"),
     ("[delta]\nmax_admit = 64000001\n", r"max_admit must be in \(0, eval\.k_headline\]"),
     # Feb 16 to Mar 1 is 13 days: a cycle that starts 13 days early overlaps the last one.
     ("[refresh]\nstart_days_before = 13\n", "start_days_before is too large"),

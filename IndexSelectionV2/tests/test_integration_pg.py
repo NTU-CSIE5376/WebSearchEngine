@@ -1854,7 +1854,7 @@ def _delta_run(cfg, work, live_dir, urls, run_id):
     live = json.loads((live_dir / "_MANIFEST.json").read_text())
     facts = {k: live[k] for k in ("scope", "k", "candidates", "tau", "model_dir",
                                   "snapshot_at", "target_batch", "model_meta")}
-    sel = work / "full" / "selection"
+    sel = work / "delta" / "scan" / "selection"
     write_run(cfg, con, "SELECT * FROM rows", sel, run_id,
               {**facts, "derived_from": live_dir.name.removeprefix("run="), "admitted": 1,
                "pushed_out": 1, "code_version": "test"}, parent_dir=live_dir)
@@ -1884,7 +1884,7 @@ def test_delta_publish_swaps_the_derived_run_in_and_syncs_the_recrawl(selectdb, 
     from isel import delta
     from isel.schedule import cycle_at
 
-    cfg = replace(_recrawl_cfg(selectdb, tmp_path, stub), "delta", enabled=True)
+    cfg = replace(_recrawl_cfg(selectdb, tmp_path, stub), "delta", mode="publish")
     # OPEN is 10-15 12:00, G-1 of the 10-16 golden day; the live run is this cycle's.
     snapshot = cycle_at(OPEN, cfg).start_at + timedelta(hours=1)
     _setup(cfg)
@@ -1906,22 +1906,30 @@ def test_delta_publish_swaps_the_derived_run_in_and_syncs_the_recrawl(selectdb, 
         # A loaded run never swapped in belongs to someone else: the lane leaves it be.
         _cycle_selection(cfg, tmp_path, "r9", [A1, A2, B1], snapshot)
         load_selection(cfg, admin, tmp_path / "full" / "selection" / "run=r9", tmp_path)
+        out = tmp_path / "delta" / "scan"
         with pytest.raises(delta.DeltaRefused, match="never swapped in"):
-            delta.publish_delta(cfg, live, d1, clock=lambda: OPEN)
+            delta.publish_delta(cfg, live, d1, out, clock=lambda: OPEN)
         assert delta.unswapped_runs(admin) == 1
+        # Refused before the load: the run stays in the scan, never in full/selection.
+        assert d1.is_dir() and not (tmp_path / "full" / "selection" / "run=r2").exists()
         _drop_unswapped(admin)                         # its owner gives it up
 
         # A load that ends at publish_by drops its table: the live list stays r1.
         late = iter([OPEN, OPEN.replace(hour=14, minute=30)])
         with pytest.raises(delta.DeltaRefused, match="publishes nothing from"):
-            delta.publish_delta(cfg, live, d1, clock=lambda: next(late))
+            delta.publish_delta(cfg, live, d1, out, clock=lambda: next(late))
         assert delta.unswapped_runs(admin) == 0
+        # A run loaded and then refused is moved aside: no later select-full takes it.
+        assert (out / "rejected" / "run=r2").is_dir()
+        assert not (tmp_path / "full" / "selection" / "run=r2").exists()
         assert _labels(admin)["live"] == "r1"
 
         # The dropped label stays taken (abandoned): a rerun derives a run of its own.
         d1 = _delta_run(cfg, tmp_path, r1, [A1, C1, A2], "r3")
-        result = delta.publish_delta(cfg, live, d1, clock=lambda: OPEN)
+        result = delta.publish_delta(cfg, live, d1, out, clock=lambda: OPEN)
         assert result["swap"]["swapped"] and result["sync"]["dropped"] == 1
+        assert result["run_dir"] == str(tmp_path / "full" / "selection" / "run=r3")
+        assert not d1.exists()
         assert _labels(admin) == {"live": "r3", "prev": "r1"}
         (cutoff,) = admin.execute("SELECT cutoff_datetime FROM model_runs "
                                   "WHERE run_label = 'r3'").fetchone()

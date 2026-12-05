@@ -277,8 +277,14 @@ def cmd_rollback(cfg: Config, args: argparse.Namespace) -> Any:
 
 
 def cmd_delta(cfg: Config, args: argparse.Namespace) -> Any:
+    from isel import delta
     from isel.delta import DeltaRefused, run_delta
+    from isel.io import LockBusy
 
+    if args.status:
+        return delta.status(cfg)
+    if args.loop:
+        delta.run_loop(cfg)
     if args.since and not args.dry_run:
         raise SystemExit("--since needs --dry-run: a publish scans from the live snapshot")
     since = datetime.fromisoformat(args.since) if args.since else None
@@ -288,6 +294,9 @@ def cmd_delta(cfg: Config, args: argparse.Namespace) -> Any:
         return run_delta(cfg, publish=args.publish, since=since)
     except DeltaRefused as exc:
         raise SystemExit(f"delta refused: {exc}") from exc
+    except LockBusy as exc:
+        raise SystemExit(f"delta: {exc}; run it again when the refresh step ends, the "
+                         "same day's scan resumes") from exc
 
 
 def cmd_verify_live(cfg: Config, args: argparse.Namespace) -> Any:
@@ -459,6 +468,11 @@ def build_parser() -> argparse.ArgumentParser:
                            "but crawlerdb")
     mode.add_argument("--publish", action="store_true",
                       help="also load, swap and recrawl-sync it, within the [delta] times")
+    mode.add_argument("--loop", action="store_true",
+                      help="run the lane once per golden day on G-1 as delta.mode says "
+                           "(the delta service)")
+    mode.add_argument("--status", action="store_true",
+                      help="print the loop's record of each golden day")
     p.add_argument("--since", metavar="ISO",
                    help="with --dry-run: scan from this time instead of the live snapshot")
     p = sub.add_parser("verify-live", help="indexed rate of a batch under the live list")
