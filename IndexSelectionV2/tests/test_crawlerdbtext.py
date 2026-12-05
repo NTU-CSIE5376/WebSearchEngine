@@ -435,6 +435,27 @@ def test_a_stopped_pull_keeps_what_it_found_and_the_next_asks_only_the_rest(cfg,
     assert set(_dataset(cfg)) == {_doc_id(u) for u in (CHALLENGED, EMPTY, VINEGARY)}
 
 
+def test_a_doc_asked_in_one_of_its_two_shards_is_asked_again_after_a_stop(cfg, tmp_path):
+    # Its row waits in the second shard; the pull stops after the first shard's lookup.
+    waiting = f"https://{SPLIT_HOST}/waiting"
+    one = replace(cfg, "text_index", crawlerdb_text_chunk=1, prior_file=_list(
+        tmp_path / "list" / "split.parquet", [waiting]))
+    db = CrawlerDb({_table(waiting, 1): {waiting: ("second", None)}})
+    report = _pull(one, db, tmp_path, until=OPEN_HOUR + timedelta(hours=1),
+                   now=lambda: OPEN_HOUR + timedelta(hours=2 if db.executed else 0))
+    assert len(db.executed) == 1 and _table(waiting, 0) in db.executed[0][0]
+    assert (report["complete"], report["docs_asked"], report["docs_found"]) == (False, 0, 0)
+    assert _unfound(one) == set()
+    report = _pull(one, db, tmp_path)
+    assert (report["complete"], report["docs_skipped"], report["docs_found"]) == (True, 0, 1)
+    assert _dataset(one) == {_doc_id(waiting): ("second", None)}
+
+
+def _unfound(cfg) -> set[int]:
+    path = Path(cfg.text_index.crawlerdb_text_root) / crawlerdbtext.UNFOUND_DIR / "ids.parquet"
+    return set(pq.read_table(path).column("doc_id").to_pylist())
+
+
 @pytest.mark.parametrize(("error", "reason"), [
     (errors.QueryCanceled("canceling statement due to statement timeout"),
      "statement_timeout"),

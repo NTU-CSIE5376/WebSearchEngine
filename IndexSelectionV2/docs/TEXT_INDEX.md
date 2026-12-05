@@ -69,7 +69,9 @@ Local engine: `OS_HEAP=3g docker compose -f deploy/compose.opensearch.yaml up -d
     `[crawlerdb.session]` settings, except `statement_timeout`: each lookup runs under
     `crawlerdb_text_statement_timeout_s` (30 s), so the guard admits lookups until about
     :57:30 instead of :56 at the session's 120 s. A URL is asked in each of its candidate
-    shards; `urls_sent` against `docs_asked` shows how often. Nothing is written to
+    shards; `urls_sent` against `docs_asked` shows how often. Such a doc counts as asked,
+    and can go to `unfound/`, only once its lookups in every candidate shard were sent.
+    Nothing is written to
     crawlerdb. On 2026-12-04 a lookup of 2,000 URLs took 0.13-0.49 s (median about
     0.26 s) on the course cluster, alone or three at once, so at a 0.5 s interval the
     pacer, not the cluster, sets the pace.
@@ -206,6 +208,10 @@ same day.
   list and the live run has been active `rank.prepull_after_h` (6 h), so the recrawl has
   given text to part of a new list first. A pre-pull ends by the next G-1's
   `rank.pull_start`, reads no metricdb and records its outcome in the next G's `pull`.
+  These ticks read only the live run and the dataset's pull record, and an error in
+  them is logged and never counts an attempt, so days of pre-pull ticks cannot fail
+  the next G. A pre-pull that raises is recorded as `prepull_failed`: the next one of
+  the same list waits `rank.prepull_after_h`, and G-1's pull runs all the same.
   G-1 then asks only for what changed since: the docs a later swap added, such as the
   delta lane's derived run swapped in on G-1, and the docs crawlerdb had nothing for.
 - **The pull.** At a swap the docs new on the list have no rows; the pull keeps the rows
@@ -218,8 +224,8 @@ same day.
   the pull never stops it:
   - a held work or build lock, a lost connection or the read windows defer to the next
     tick, without an attempt, until `rank.build_start`;
-  - any other error is recorded in the record's `pull` as `failed`, without an attempt,
-    and is not tried again for the same list of G;
+  - any other error on G-1 is recorded in the record's `pull` as `failed`, without an
+    attempt, and is not tried again for the same list of G;
   - a build on a dataset of another list, with no pull of the live list, records `pull`
     as `skipped` with the reason; a pull of the live list that stopped early keeps its
     `done` record with `complete` false.

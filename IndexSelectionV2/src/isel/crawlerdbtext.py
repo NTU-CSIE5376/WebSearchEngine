@@ -94,28 +94,52 @@ def lookup_sql(cfg: Config, shard: int) -> str:
     return f"SELECT url, title, anchor_text FROM {_table_name(cfg, shard)} WHERE url = ANY(%s)"
 
 
-def _chunks(docs: Iterable[pa.RecordBatch], router: ShardRouter,
-            size: int) -> Iterator[tuple[int, dict[str, int], int]]:
-    """(shard, doc id by URL, docs) lookups of at most `size` URLs, in the order of `docs`.
+def _chunks(docs: Iterable[pa.RecordBatch], router: ShardRouter, size: int
+            ) -> Iterator[tuple[int, dict[str, int], dict[int, int]]]:
+    """(shard, doc id by URL, shards by doc id) lookups of at most `size` URLs, in order.
 
     A URL goes to each of its candidate shards. A shard's chunk is sent when it is full,
-    so the best ranks are asked first; the partial chunks follow at the end. `docs`
-    counts the URLs whose first candidate shard is the chunk's, so the chunks sent add
-    up to the docs asked, each once.
+    so the best ranks are asked first; the partial chunks follow at the end. The last
+    item counts the candidate shards of the chunk's docs that have more than one: such
+    a doc is asked only once its chunks of every shard are sent (`_Asked`).
     """
     pending: dict[int, dict[str, int]] = defaultdict(dict)
-    firsts: dict[int, int] = defaultdict(int)
+    multi: dict[int, dict[int, int]] = defaultdict(dict)
     for batch in docs:
         for doc_id, url in zip(batch.column("doc_id").to_pylist(),
                                batch.column("url").to_pylist(), strict=True):
             shards = router.candidate_shards(url)
-            firsts[shards[0]] += 1
             for shard in shards:
                 pending[shard][url] = doc_id
+                if len(shards) > 1:
+                    multi[shard][doc_id] = len(shards)
                 if len(pending[shard]) == size:
-                    yield shard, pending.pop(shard), firsts.pop(shard, 0)
+                    yield shard, pending.pop(shard), multi.pop(shard, {})
     for shard, urls in sorted(pending.items()):
-        yield shard, urls, firsts.pop(shard, 0)
+        yield shard, urls, multi.pop(shard, {})
+
+
+class _Asked:
+    """The docs whose lookups were sent to every candidate shard."""
+
+    def __init__(self) -> None:
+        self.ids: list[pa.Array] = []
+        self.docs = 0
+        self._left: dict[int, int] = {}
+
+    def sent(self, urls: dict[str, int], multi: dict[int, int]) -> None:
+        done = []
+        for doc_id in urls.values():
+            shards = multi.get(doc_id)
+            if shards is not None:
+                left = self._left.get(doc_id, shards) - 1
+                if left:
+                    self._left[doc_id] = left
+                    continue
+                self._left.pop(doc_id, None)
+            done.append(doc_id)
+        self.ids.append(pa.array(done, pa.uint64()))
+        self.docs += len(done)
 
 
 def _text(value: str | None, chars: int | None = None) -> str | None:
@@ -220,8 +244,8 @@ def _pull(cfg: Config, session: ReadOnlySession, router: ShardRouter, text_root:
     started, started_at = clock(), now()
     admitted = session.admit_s
     rows: list[dict[str, Any]] = []
-    asked_ids: list[pa.Array] = []
-    files = found = titles = anchors = queries = asked = sent = 0
+    asked = _Asked()
+    files = found = titles = anchors = queries = sent = 0
     stop_reason: str | None = None
     # A doc with two candidate shards can be in both; it gets one row.
     seen: set[int] = set()
@@ -253,7 +277,7 @@ def _pull(cfg: Config, session: ReadOnlySession, router: ShardRouter, text_root:
         limit = (now() + timedelta(minutes=t.crawlerdb_text_max_minutes)
                  if t.crawlerdb_text_max_minutes else None)
         deadline = min((d for d in (limit, until) if d is not None), default=None)
-        for shard, urls, firsts in _chunks(docs, router, t.crawlerdb_text_chunk):
+        for shard, urls, multi in _chunks(docs, router, t.crawlerdb_text_chunk):
             try:
                 found_rows = session.fetchall(lookup_sql(cfg, shard), (list(urls),),
                                               deadline=deadline)
@@ -264,9 +288,8 @@ def _pull(cfg: Config, session: ReadOnlySession, router: ShardRouter, text_root:
                     raise
                 break
             queries += 1
-            asked += firsts
+            asked.sent(urls, multi)
             sent += len(urls)
-            asked_ids.append(pa.array(list(urls.values()), pa.uint64()))
             for url, title, anchor in found_rows:
                 doc_id = urls[url]
                 title, anchor = _text(title), _text(anchor, t.crawlerdb_anchor_chars)
@@ -282,7 +305,7 @@ def _pull(cfg: Config, session: ReadOnlySession, router: ShardRouter, text_root:
                 flush()
             if queries % t.progress_every == 0:
                 log.info("crawlerdb text: %d queries, %d of %d docs asked, %d found in %.0f s",
-                         queries, asked, to_ask, found, clock() - lookups_started)
+                         queries, asked.docs, to_ask, found, clock() - lookups_started)
         lookup_seconds = clock() - lookups_started
         if stop_reason == "deadline" and not queries:
             raise ReadWindowClosed("no crawlerdb lookup fits before the read windows close "
@@ -291,7 +314,7 @@ def _pull(cfg: Config, session: ReadOnlySession, router: ShardRouter, text_root:
         if rows:
             flush()
         if stop_reason is not None:
-            _write_unfound(con, asked_ids, staging)
+            _write_unfound(con, asked.ids, staging)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
@@ -301,7 +324,7 @@ def _pull(cfg: Config, session: ReadOnlySession, router: ShardRouter, text_root:
               "prior_run": prior_run, "started_at": started_at.isoformat(),
               "finished_at": now().isoformat(), "docs_wanted": int(wanted),
               "docs_reused": reused, "docs_skipped": skipped, "docs_to_ask": int(to_ask),
-              "docs_asked": asked,
+              "docs_asked": asked.docs,
               "docs_found": found, "with_title": titles, "with_anchor": anchors,
               "queries": queries, "urls_sent": sent, "files": files + bool(reused),
               "complete": stop_reason is None, "stop_reason": stop_reason,

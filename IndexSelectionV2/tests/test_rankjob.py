@@ -911,7 +911,7 @@ def test_dry_run_reports_the_pull_without_pulling(pulling):
     out = dry_run(pulling.cfg, pulling.ports(Clock(PULL)), Clock(PULL))
     assert out["would"] == "pull"
     assert out["crawlerdb_text"] == {"dataset_run": "run-1030", "dataset_complete": True,
-                                     "pull_due": True, "prepull_due": False, "pull": None}
+                                     "pull_due": True, "pull": None}
     assert pulling.pulls == []
 
 
@@ -1016,20 +1016,54 @@ def test_no_prepull(pulling, case):
     assert out["golden_day"] == (G if stays else NEXT_G).isoformat()
 
 
-def test_a_failed_prepull_is_not_retried_for_the_same_list(pulling):
+def test_a_failed_prepull_waits_and_leaves_g_minus_1_its_pull(pulling):
     w = pulling
     _done(w)
     w.pull_error = textindex.TextIndexError("dims/split_hosts.parquet is missing")
     w.tick(FREE_DAY)
     record = w.record(NEXT_G)
-    assert (record.pull["status"], record.attempts) == ("failed", 0)
-    w.tick(FREE_DAY + timedelta(minutes=10))
+    assert (record.pull["status"], record.attempts, record.status) == (
+        rankjob.PREPULL_FAILED, 0, Status.PENDING)
+    # The next pre-pull of the same list waits rank.prepull_after_h.
+    wait = timedelta(hours=w.cfg.rank.prepull_after_h)
+    w.tick(FREE_DAY + wait - timedelta(minutes=10))
     assert len(w.pulls) == 1
-    # A new list is pulled again.
+    w.tick(FREE_DAY + wait)
+    assert len(w.pulls) == 2
+    # Still failing on G-1: the pull at its pull time runs all the same.
+    out = w.tick(NEXT_PULL)
+    assert out["decision"] == "pull" and w.pulls[-1] == NEXT_BUILD
+    assert w.record(NEXT_G).pull["status"] == "failed"
+
+
+def test_a_failed_prepull_does_not_hold_back_a_new_list(pulling):
+    w = pulling
+    _done(w)
+    w.pull_error = textindex.TextIndexError("dims/split_hosts.parquet is missing")
+    w.tick(FREE_DAY)
     w.pull_error = None
     w.live = LiveRun("run-1120", FREE_DAY - timedelta(hours=7))
-    w.tick(FREE_DAY + timedelta(minutes=20))
+    w.tick(FREE_DAY + timedelta(minutes=10))
     assert len(w.pulls) == 2 and w.record(NEXT_G).pull["run"] == "run-1120"
+
+
+def test_errors_in_prepull_ticks_never_fail_the_next_g(pulling):
+    w = pulling
+    _done(w)
+    ports = w.ports
+
+    def boom():
+        raise psycopg.OperationalError("selectdb: relation model_runs does not exist")
+
+    w.ports = lambda clock: dataclasses.replace(ports(clock), live_run=boom)
+    for n in range(w.cfg.rank.max_attempts + 2):
+        out = w.tick(FREE_DAY + timedelta(minutes=10 * n))
+        assert out["decision"] == "idle" and out["why"].startswith("pre-pull deferred")
+    record = w.record(NEXT_G)
+    assert (record.status, record.attempts, record.pull) == (Status.PENDING, 0, None)
+    # G-1 works as if nothing happened.
+    w.ports = ports
+    assert w.tick(NEXT_PULL)["decision"] == "pull"
 
 
 def test_a_prepull_that_cannot_run_defers_without_an_attempt(pulling):
@@ -1039,12 +1073,14 @@ def test_a_prepull_that_cannot_run_defers_without_an_attempt(pulling):
     _done(w)
     w.pull_error = ReadWindowClosed("no lookup fits")
     out = w.tick(FREE_DAY)
-    assert out["decision"] == "idle" and out["why"].startswith("deferred")
+    assert out["decision"] == "idle" and out["why"].startswith("pre-pull deferred")
     assert w.record(NEXT_G).attempts == 0 and w.record(NEXT_G).pull is None
 
 
 def test_dry_run_after_g_reports_the_prepull(pulling):
     _done(pulling)
     out = dry_run(pulling.cfg, pulling.ports(Clock(FREE_DAY)), Clock(FREE_DAY))
-    assert (out["golden_day"], out["would"]) == (NEXT_G.isoformat(), "pull")
-    assert out["crawlerdb_text"]["prepull_due"] is True and pulling.pulls == []
+    # It reports G itself, and the pre-pull a tick would run for the next G.
+    assert out["golden_day"] == G.isoformat()
+    assert (out["prepull"]["golden_day"], out["prepull"]["due"]) == (NEXT_G.isoformat(), True)
+    assert pulling.pulls == []
