@@ -514,9 +514,18 @@ def pull_due(cfg: Config, record: RankRecord, ev: Evidence) -> bool:
 
 
 def prepulls(cfg: Config, now: datetime) -> bool:
-    """A pre-pull may run at `now`: it is on, the job pulls, and `now` is no guard day."""
-    return (pulls(cfg) and cfg.rank.prepull
-            and utc(now).day not in cfg.guard.month_days)
+    """A pre-pull may run at `now`: it is on, the job pulls, and `now` is no guard day.
+
+    Nor the delta lane's day while it runs (`delta.mode`): its scan reads crawlerdb that
+    morning, and a swap before `rank.pull_start` would leave the pre-pull's list behind.
+    """
+    from isel.delta import golden_day_after
+
+    today = utc(now).date()
+    lane_day = (cfg.delta.mode != "off" and golden_day_after(today, cfg)
+                - timedelta(days=cfg.delta.day_offset) == today)
+    return (pulls(cfg) and cfg.rank.prepull and today.day not in cfg.guard.month_days
+            and not lane_day)
 
 
 def prepull_due(cfg: Config, now: datetime, record: RankRecord, ev: Evidence) -> bool:
