@@ -1096,10 +1096,15 @@ def _lane_at(cfg, hhmm: str) -> datetime:
     return _at((NEXT_PULL - timedelta(hours=12)).date(), hhmm)
 
 
-@pytest.mark.parametrize(("mode", "hhmm"), [("off", "09:10"), ("dry_run", "09:10"),
-                                            ("publish", "09:09"), ("publish", "14:30")])
-def test_the_delta_lane_day_prepulls_outside_a_publishing_lane_window(pulling, mode, hhmm):
+@pytest.mark.parametrize(("mode", "hhmm", "until"), [
+    ("off", "09:10", None), ("dry_run", "09:10", None), ("publish", "09:09", "09:10"),
+    ("publish", "14:30", None)])
+def test_the_delta_lane_day_prepulls_outside_a_publishing_lane_window(pulling, mode, hhmm,
+                                                                      until):
+    """A pre-pull before a publishing lane's scan_start ends there, the others at G-1's
+    pull time."""
     w = pulling
     _done(w)
     w.cfg = replace(w.cfg, "delta", mode=mode)
-    assert w.tick(_lane_at(w.cfg, hhmm))["decision"] == "pull" and w.pulls == [NEXT_PULL]
+    end = _lane_at(w.cfg, until) if until else NEXT_PULL
+    assert w.tick(_lane_at(w.cfg, hhmm))["decision"] == "pull" and w.pulls == [end]

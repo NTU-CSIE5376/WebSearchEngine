@@ -549,9 +549,21 @@ def prepull_due(cfg: Config, now: datetime, record: RankRecord, ev: Evidence) ->
 
 
 def pull_until(cfg: Config, now: datetime, golden_day: date) -> datetime:
-    """When a pull at `now` must end: G-1's pull time for a pre-pull, else its build time."""
+    """When a pull at `now` must end: G-1's pull time for a pre-pull, else its build time.
+
+    A pre-pull before a publishing delta lane's `scan_start` ends there, so it never reads
+    crawlerdb alongside the lane's scan (`prepulls`).
+    """
+    from isel.delta import _at
+
     start = work_from(golden_day, cfg.rank)
-    return start if utc(now) < start else build_from(golden_day, cfg.rank)
+    if utc(now) >= start:
+        return build_from(golden_day, cfg.rank)
+    if cfg.delta.mode == "publish":
+        scan = _at(golden_day - timedelta(days=cfg.delta.day_offset), cfg.delta.scan_start)
+        if utc(now) < scan:
+            return min(start, scan)
+    return start
 
 
 # ---------------------------------------------------------------- plan
