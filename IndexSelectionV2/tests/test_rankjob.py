@@ -994,7 +994,7 @@ def test_a_swap_on_the_next_g_minus_1_pulls_only_at_its_pull_time(pulling):
 
 @pytest.mark.parametrize("case", ["guard_day", "just_activated", "no_activation",
                                   "dataset_complete", "prepull_off", "g_pending",
-                                  "delta_lane_day"])
+                                  "delta_lane_window"])
 def test_no_prepull(pulling, case):
     w = pulling
     now = FREE_DAY
@@ -1010,9 +1010,9 @@ def test_no_prepull(pulling, case):
         _dataset_of(w, LIVE.label)
     elif case == "prepull_off":
         w.cfg = replace(w.cfg, "rank", prepull=False)
-    elif case == "delta_lane_day":
-        w.cfg = replace(w.cfg, "delta", mode="dry_run")
-        now = NEXT_PULL - timedelta(hours=12)
+    elif case == "delta_lane_window":
+        w.cfg = replace(w.cfg, "delta", mode="publish")
+        now = _lane_at(w.cfg, w.cfg.delta.scan_start)
     out = w.tick(now)
     assert w.pulls == []
     # The job moves on to the next G only when G is final and pre-pulls are on.
@@ -1090,8 +1090,16 @@ def test_dry_run_after_g_reports_the_prepull(pulling):
     assert pulling.pulls == []
 
 
-def test_the_delta_lane_day_prepulls_only_while_the_lane_is_off(pulling):
+def _lane_at(cfg, hhmm: str) -> datetime:
+    from isel.delta import _at
+
+    return _at((NEXT_PULL - timedelta(hours=12)).date(), hhmm)
+
+
+@pytest.mark.parametrize(("mode", "hhmm"), [("off", "09:10"), ("dry_run", "09:10"),
+                                            ("publish", "09:09"), ("publish", "14:30")])
+def test_the_delta_lane_day_prepulls_outside_a_publishing_lane_window(pulling, mode, hhmm):
     w = pulling
     _done(w)
-    lane_day = NEXT_PULL - timedelta(hours=12)
-    assert w.tick(lane_day)["decision"] == "pull" and w.pulls == [NEXT_PULL]
+    w.cfg = replace(w.cfg, "delta", mode=mode)
+    assert w.tick(_lane_at(w.cfg, hhmm))["decision"] == "pull" and w.pulls == [NEXT_PULL]
