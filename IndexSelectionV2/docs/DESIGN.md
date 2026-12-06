@@ -585,7 +585,8 @@ rollback). CLEAR deletes `work/delta` with the export.
 **With the rank job.** The rank job pulls crawlerdb text for the live list from
 `rank.pull_start` (15:00) on G-1, so the config refuses a `publish_by` after it when
 `day_offset` is 1. The pull and the build then use the derived list
-(`docs/TEXT_INDEX.md`).
+(`docs/TEXT_INDEX.md`). While `delta.mode` is not "off", the rank job's pre-pull leaves
+crawlerdb to the lane's scan from `delta.scan_start` to `delta.publish_by` on its day.
 
 **Cost.** The 12-03 measurement: a full scan of the four tables is 7.9 session-hours,
 about 2.6 h with 3 sessions. The 12-01 backtest estimated +1.0 / +1.9 pt indexCov and

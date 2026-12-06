@@ -994,7 +994,7 @@ def test_a_swap_on_the_next_g_minus_1_pulls_only_at_its_pull_time(pulling):
 
 @pytest.mark.parametrize("case", ["guard_day", "just_activated", "no_activation",
                                   "dataset_complete", "prepull_off", "g_pending",
-                                  "delta_lane_window"])
+                                  "publish_lane_window", "dry_run_lane_window"])
 def test_no_prepull(pulling, case):
     w = pulling
     now = FREE_DAY
@@ -1010,8 +1010,8 @@ def test_no_prepull(pulling, case):
         _dataset_of(w, LIVE.label)
     elif case == "prepull_off":
         w.cfg = replace(w.cfg, "rank", prepull=False)
-    elif case == "delta_lane_window":
-        w.cfg = replace(w.cfg, "delta", mode="publish")
+    elif case.endswith("_lane_window"):
+        w.cfg = replace(w.cfg, "delta", mode=case.removesuffix("_lane_window"))
         now = _lane_at(w.cfg, w.cfg.delta.scan_start)
     out = w.tick(now)
     assert w.pulls == []
@@ -1097,12 +1097,11 @@ def _lane_at(cfg, hhmm: str) -> datetime:
 
 
 @pytest.mark.parametrize(("mode", "hhmm", "until"), [
-    ("off", "09:10", None), ("dry_run", "09:10", None), ("publish", "09:09", "09:10"),
-    ("publish", "14:30", None)])
-def test_the_delta_lane_day_prepulls_outside_a_publishing_lane_window(pulling, mode, hhmm,
-                                                                      until):
-    """A pre-pull before a publishing lane's scan_start ends there, the others at G-1's
-    pull time."""
+    ("off", "09:10", None), ("dry_run", "09:09", "09:10"), ("dry_run", "14:30", None),
+    ("publish", "09:09", "09:10"), ("publish", "14:30", None)])
+def test_the_delta_lane_day_prepulls_outside_the_lane_window(pulling, mode, hhmm, until):
+    """A pre-pull before a running lane's scan_start ends there, the others at G-1's
+    pull time: a list swapped in on G-2 still pre-pulls on G-1 morning."""
     w = pulling
     _done(w)
     w.cfg = replace(w.cfg, "delta", mode=mode)

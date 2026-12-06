@@ -516,14 +516,14 @@ def pull_due(cfg: Config, record: RankRecord, ev: Evidence) -> bool:
 def prepulls(cfg: Config, now: datetime) -> bool:
     """A pre-pull may run at `now`: it is on, the job pulls, and `now` is no guard day.
 
-    Nor inside the publishing delta lane's window on its day: the scan reads crawlerdb
-    then, and its swap would leave the pre-pull's list behind. A list swapped in on G-2
-    still pre-pulls on G-1 before `delta.scan_start`.
+    Nor inside the delta lane's window on its day while `delta.mode` is not "off": a dry
+    run scans crawlerdb then too, and a publish's swap would leave the pre-pull's list
+    behind. A list swapped in on G-2 still pre-pulls on G-1 before `delta.scan_start`.
     """
     from isel.delta import _at, golden_day_after
 
     today = utc(now).date()
-    lane = (cfg.delta.mode == "publish" and golden_day_after(today, cfg)
+    lane = (cfg.delta.mode != "off" and golden_day_after(today, cfg)
             - timedelta(days=cfg.delta.day_offset) == today
             and _at(today, cfg.delta.scan_start) <= utc(now) < _at(today, cfg.delta.publish_by))
     return (pulls(cfg) and cfg.rank.prepull and today.day not in cfg.guard.month_days
@@ -551,15 +551,15 @@ def prepull_due(cfg: Config, now: datetime, record: RankRecord, ev: Evidence) ->
 def pull_until(cfg: Config, now: datetime, golden_day: date) -> datetime:
     """When a pull at `now` must end: G-1's pull time for a pre-pull, else its build time.
 
-    A pre-pull before a publishing delta lane's `scan_start` ends there, so it never reads
-    crawlerdb alongside the lane's scan (`prepulls`).
+    A pre-pull before the delta lane's `scan_start` ends there while `delta.mode` is not
+    "off", so it never reads crawlerdb alongside the lane's scan (`prepulls`).
     """
     from isel.delta import _at
 
     start = work_from(golden_day, cfg.rank)
     if utc(now) >= start:
         return build_from(golden_day, cfg.rank)
-    if cfg.delta.mode == "publish":
+    if cfg.delta.mode != "off":
         scan = _at(golden_day - timedelta(days=cfg.delta.day_offset), cfg.delta.scan_start)
         if utc(now) < scan:
             return min(start, scan)

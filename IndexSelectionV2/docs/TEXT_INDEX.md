@@ -208,6 +208,10 @@ same day.
   list and the live run has been active `rank.prepull_after_h` (6 h), so the recrawl has
   given text to part of a new list first. A pre-pull ends by the next G-1's
   `rank.pull_start`, reads no metricdb and records its outcome in the next G's `pull`.
+  While `delta.mode` is not "off", none runs on the lane's day from `delta.scan_start`
+  to `delta.publish_by`, and one that starts before ends at `delta.scan_start`: the
+  lane's scan, a dry run's too, reads crawlerdb alone. A list swapped in on G-2, as in
+  December, still pre-pulls on G-1 morning.
   These ticks read only the live run and the dataset's pull record, and an error in
   them is logged and never counts an attempt, so days of pre-pull ticks cannot fail
   the next G. A pre-pull that raises is recorded as `prepull_failed`: the next one of
