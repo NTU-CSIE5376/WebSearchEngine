@@ -194,7 +194,7 @@ def test_a_dry_run_scans_from_the_live_snapshot_and_writes_under_the_delta_dir(
 # ---------------------------------------------------------------- refusals
 
 DECEMBER = ROOT / "config" / "december-2026.toml"
-CUTOFF = datetime(2026, 12, 11, 3, tzinfo=UTC)       # the Dec 15 cycle starts 12-11 02:15
+CUTOFF = datetime(2026, 12, 13, 3, tzinfo=UTC)       # the Dec 15 cycle starts 12-13 02:15
 
 
 @pytest.fixture
@@ -245,12 +245,15 @@ def test_the_lane_refuses_inside_the_guard_month_window(dec_cfg):
 
 
 def test_a_dry_run_needs_only_a_select_full_live_run_of_this_cycle(dec_cfg):
-    # Dec 8: the Dec 1 list is live and Dec 1's cycle owns Dec 7 (no list for Dec 8).
-    dec1 = _december_live(cutoff_at=datetime(2026, 11, 27, 3, tzinfo=UTC))
-    assert refusals(dec_cfg, _at(7, 9, 10), dec1, publish=False) == []
-    assert refusals(replace(dec_cfg, "delta", mode="off"), _at(13, 2), _december_live(),
+    # Dec 7: the Dec 8 cycle owns it, and its list went live on Dec 6.
+    dec8 = _december_live(cutoff_at=datetime(2026, 12, 6, 3, tzinfo=UTC))
+    assert refusals(dec_cfg, _at(7, 9, 10), dec8, publish=False) == []
+    assert refusals(replace(dec_cfg, "delta", mode="off"), _at(14, 2), _december_live(),
                     publish=False) == []
-    assert refusals(dec_cfg, _at(14, 10), dec1, publish=False) != []
+    assert refusals(dec_cfg, _at(14, 10), dec8, publish=False) != []
+    # A Dec 8 cycle that has not swapped by Dec 7 leaves the Dec 1 list: no dry run.
+    dec1 = _december_live(cutoff_at=datetime(2026, 11, 29, 3, tzinfo=UTC))
+    assert refusals(dec_cfg, _at(7, 9, 10), dec1, publish=False) != []
 
 
 def test_the_cli_refuses_since_without_dry_run(tmp_path, capsys):
