@@ -211,6 +211,8 @@ class RankCfg:
     pull_start: str
     build_start: str
     build_latest: str
+    prepull: bool
+    prepull_after_h: float
     poll_s: float
     max_attempts: int
     writer_dsn_env: str
@@ -310,6 +312,8 @@ class TextIndexCfg:
     crawlerdb_anchor_chars: int
     crawlerdb_text_file_rows: int
     crawlerdb_text_max_minutes: float
+    crawlerdb_text_min_interval_s: float
+    crawlerdb_text_statement_timeout_s: int
 
 
 @dataclass(frozen=True)
@@ -643,6 +647,11 @@ def _validate_text_index(cfg: Config, need: Any) -> None:
          "text_index crawlerdb sizes and counts must be > 0")
     need(t.crawlerdb_text_max_minutes >= 0,
          "text_index.crawlerdb_text_max_minutes must be >= 0")
+    need(t.crawlerdb_text_min_interval_s >= 0,
+         "text_index.crawlerdb_text_min_interval_s must be >= 0")
+    need(0 < t.crawlerdb_text_statement_timeout_s <= cfg.guard.timeout_cap_s,
+         "text_index.crawlerdb_text_statement_timeout_s must be > 0 and at most "
+         "guard.timeout_cap_s")
 
 
 def _validate_full(cfg: Config, need: Any) -> None:
@@ -731,6 +740,7 @@ def _validate_rank(cfg: Config, need: Any) -> None:
     need(set(cfg.schedule.swap_freeze_days) <= set(cfg.guard.month_days),
          "guard.month_days must hold every schedule.swap_freeze_days day")
     need(r.poll_s > 0, "rank.poll_s must be > 0")
+    need(r.prepull_after_h >= 0, "rank.prepull_after_h must be >= 0")
     need(r.max_attempts >= 1, "rank.max_attempts must be >= 1")
     need(all(f"{{{k}}}" in r.coverage_table_fmt for k in ("tag", "team")),
          "rank.coverage_table_fmt must hold {tag} and {team}")

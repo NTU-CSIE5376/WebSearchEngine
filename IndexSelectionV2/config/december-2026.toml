@@ -6,23 +6,34 @@
 #
 # deploy/compose.december-2026.yaml passes it to rank and refresh. rank takes it from
 # its first start. refresh only while no cycle sits between its start_at and clear_by:
-# after the Dec 1 cycle is done and before 2026-12-11 12:00 UTC. In between, a cycle
-# whose export is not yet cleared past clear_by ends skipped_late (docs/DESIGN.md §11).
+# after the Dec 1 cycle is done and before 2026-12-06 02:15 UTC, the Dec 8 start. A
+# start up to the Dec 8 clear_by (14:15) still makes the Dec 8 list; a later one ends
+# Dec 8 skipped_late with the Dec 1 list, and Dec 15 still gets its list from a start
+# before 2026-12-13 14:15 (docs/DESIGN.md §11).
 
 [guard]
 month_days = [1, 8, 15]                  # every batch day: the rank job ranks all three
 month_window = ["00:00", "16:00"]
 
 [schedule]
-swap_freeze_days = [1, 15]               # new lists only for Dec 1 and Dec 15; Dec 8 reads
-swap_freeze_window = ["00:00", "16:00"]  # the Dec 1 list, rebuilt into a newer index
+swap_freeze_days = [1, 8, 15]            # a new list for every batch day. Dec 8's keywords
+swap_freeze_window = ["00:00", "16:00"]  # trend in its own week: on batch 23 the listed
+                                         # golden first fetched 2-9 days before G was 3.5
+                                         # points of head indexCov, all lost to a list
+                                         # 9 days old
 
 [refresh]
-start_days_before = 4                    # swap ~G-4 evening: ~3 days of recrawl before
-                                         # the G-1 index build. No batch falls in the two
-                                         # extra days, so training loses nothing
+start_days_before = 2                    # snapshot at G-2 02:15: on batch 23 two days
+                                         # fresher than G-4 gave +0.5 to +1.8 points of
+                                         # indexCov, two days of recrawl only ~0.1 RankCov
+swap_margin_min = 540                    # swap_by = G-1 15:00 = rank.pull_start, so the
+                                         # rank job pulls and builds the final list once.
+                                         # A cycle that misses it ends skipped_late and G
+                                         # keeps the previous list; a swap after ~22:50
+                                         # would leave G no index of its list (refused)
 
 [delta]
-mode = "dry_run"                         # Dec 7: a shadow run on the Dec 1 list, no swap.
+mode = "dry_run"                         # Dec 7: a shadow run on the Dec 8 list, no swap;
+                                         # refused if that cycle has not swapped by 09:10.
                                          # Set "publish" for Dec 14 (G-1 of Dec 15) only
                                          # once the Dec 8 shadow checks out

@@ -411,7 +411,8 @@ $D --profile recrawl stop recrawl-plan # stops sending new jobs at once
 `$D --profile refresh up -d refresh` starts a loop that makes a new list live before
 every golden day G (a `schedule.swap_freeze_days` day). Run `check-config` on the image
 first. The service needs the TA's standing approval: it reads crawlerdb (`pull-full`)
-and metricdb (`pull-golden`) every two weeks.
+and metricdb (`pull-golden`) once per golden day: every two weeks, weekly in December
+2026.
 
 Each G owns one cycle (`isel/schedule.py`, `[refresh]` in the config):
 
@@ -454,15 +455,23 @@ when its `model_runs.cutoff_datetime` is at or after `start_at`.
   and prev.
 - **The text index** is built by the `rank` service on G-1, which then writes G's rank
   rate (`docs/TEXT_INDEX.md`, "The rank job"). Refresh does not build it.
-- **December 2026** has batches on Dec 1, 8 and 15, and new lists only for Dec 1 and
-  15: `config/december-2026.toml` goes after the other configs, through
-  `deploy/compose.december-2026.yaml`. Recreate `refresh` with it while no cycle sits
-  between its `start_at` and `clear_by` (after the Dec 1 cycle, before Dec 11 12:00
-  UTC), or the cycle ends `skipped_late`:
+- **December 2026** has batches and new lists on Dec 1, 8 and 15:
+  `config/december-2026.toml` goes after the other configs, through
+  `deploy/compose.december-2026.yaml`. Its cycles start at G-2 02:15 and must swap by
+  G-1 15:00 (`refresh.swap_margin_min` 540), when the rank job starts on G's list; a
+  cycle that misses it ends `skipped_late` and G keeps the previous list. Recreate
+  `refresh` with it while no cycle sits between its `start_at` and `clear_by`: after
+  the Dec 1 cycle and before Dec 6 02:15 UTC. A start up to Dec 6 14:15 still makes the
+  Dec 8 list; a later one leaves Dec 8 on the Dec 1 list, and Dec 15 gets its list from
+  a start before Dec 13 14:15:
   `docker compose --env-file ~/isel/compose.env -f deploy/compose.compute.yaml -f
   deploy/compose.december-2026.yaml --profile refresh up -d refresh`. Without it the
   cycle makes a Dec 16 list, which may swap on Dec 15 after Metric measured, and the
   rank job refuses Dec 15. The `rank` service takes it from its first start.
+- **Free disk.** The export stops before a file when `work_dir` has less than
+  `full.min_free_gb` (150 GB) free. Its clear frees the old export first, so the disk
+  needs about 150 GB plus the growth of the new export, and the score's DuckDB spill
+  (`duckdb.max_temp_directory_size`) goes to the same disk. Check `df` before a cycle.
 
 `$J refresh --status` prints the cycle, its outcome, the evidence, each step's state and
 the next decision. It writes nothing and holds no lock; `work_lock` says who holds

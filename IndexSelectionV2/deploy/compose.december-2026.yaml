@@ -1,16 +1,20 @@
-# December 2026 golden days (config/december-2026.toml): batches on Dec 1, 8 and 15,
-# new lists only for Dec 1 and 15. Pass it after compose.compute.yaml, per service:
+# December 2026 golden days (config/december-2026.toml): batches and new lists on Dec 1,
+# 8 and 15. Pass it after compose.compute.yaml, per service, on an image of the commit
+# that holds the overlay (the image bakes config/):
 #   rank:    from its first `up`, before Nov 30 15:00 UTC (the Dec 1 pull, then build):
 #     docker compose --env-file ~/isel/compose.env -f deploy/compose.compute.yaml \
 #       -f deploy/compose.december-2026.yaml --profile rank up -d rank
-#   refresh: once, after the Dec 1 cycle is done and before Dec 11 12:00 UTC (DESIGN §11):
+#   refresh: once, after the Dec 1 cycle is done and before Dec 6 02:15 UTC (DESIGN §11):
 #     docker compose --env-file ~/isel/compose.env -f deploy/compose.compute.yaml \
 #       -f deploy/compose.december-2026.yaml --profile refresh up -d refresh
-#   delta:   before Dec 7 09:10 UTC, to dry-run the lane on the Dec 1 list for Dec 8:
+#   delta:   before Dec 7 09:10 UTC, to dry-run the lane on Dec 7 (G-1 of Dec 8):
 #     docker compose --env-file ~/isel/compose.env -f deploy/compose.compute.yaml \
 #       -f deploy/compose.december-2026.yaml --profile delta up -d delta
-# Without it refresh makes the Dec 16 list instead of Dec 15's, and the rank job never
-# ranks Dec 8 or Dec 15. Drop it after Dec 15 is ranked.
+#   Check it through the refresh service, which has the overlay (the isel service has not):
+#     docker compose ... -f deploy/compose.december-2026.yaml run --rm refresh refresh --status
+# Without it refresh makes the Dec 16 list instead of Dec 8's and Dec 15's, and the rank
+# job never ranks Dec 8 or Dec 15. Drop it after Dec 15 is ranked, before Dec 30 02:15
+# UTC, when the overlay would start a Jan 1 cycle.
 services:
   rank:
     entrypoint: ["isel", "--config", "/app/config/isel.toml",

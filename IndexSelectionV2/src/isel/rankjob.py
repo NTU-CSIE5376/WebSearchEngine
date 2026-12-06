@@ -14,9 +14,14 @@ Data shape:
 
 G is every `guard.month_days` day: a batch day, which may or may not get a new list.
 On G-1 from `rank.pull_start` the job pulls crawlerdb's title and anchor text of the live
-list's docs without text (`isel.crawlerdbtext`), unless the dataset's pull record already
-names the live run; a pull that fails or cannot run before `rank.build_start` never stops
-the build. From `rank.build_start` it builds the text index of the live list, so the
+list's docs without text (`isel.crawlerdbtext`), unless the dataset's pull record says it
+holds all of the live list; a pull that stops early goes on at the next tick, and one
+that fails or cannot finish before `rank.build_start` never stops the build. Once G is
+final, the job pre-pulls for the next G (`rank.prepull`): the same pull, from
+`rank.prepull_after_h` after the live run's activation until the next G-1's
+`rank.pull_start`, so G-1 asks only for the docs a later swap adds.
+
+From `rank.build_start` it builds the text index of the live list, so the
 index is ready when the batch appears. From G on it pins G's index: the newest build
 of the live list that started before G. The pin is a file under `text_index/pins`
 that every build keeps, so a rebuild for the next G leaves the index; it goes when G
@@ -76,8 +81,8 @@ RANK_DIR = "rank"   # under work_dir: `lock`, `<G>.json`, `<G>.snapshot.json`, `
 _MAX_GAP_DAYS = 62
 _REASON_CHARS = 500
 # The pull report's fields a record keeps (`crawlerdbtext.pull_crawlerdb_text`).
-_PULL_FIELDS = ("started_at", "finished_at", "docs_wanted", "docs_found", "docs_kept",
-                "stopped")
+_PULL_FIELDS = ("started_at", "finished_at", "docs_wanted", "docs_reused", "docs_to_ask",
+                "docs_asked", "docs_found", "complete", "stop_reason")
 
 Clock = Callable[[], datetime]
 
@@ -166,7 +171,8 @@ class RankRecord:
     # ranked_rate}: every URL, before Metric measures
     shadow: dict[str, Any] = field(default_factory=dict)
     snapshot_sha256: str | None = None
-    # G-1's crawlerdb text pull: {run, status: done|failed|skipped, reason or the counts}
+    # The last crawlerdb text pull for G, a pre-pull or G-1's: {run, status:
+    # done|failed|skipped, reason or the counts}
     pull: dict[str, Any] | None = None
 
     def to_json(self) -> dict[str, Any]:
@@ -394,6 +400,7 @@ class Evidence:
     listed: frozenset[str] | None = None     # the rows' lookup URLs on the live list
     snapshot: Snapshot | None = None         # saved by an earlier tick of G
     text_run: str | None = None              # the live run the crawlerdb text was pulled for
+    text_complete: bool = False              # that pull asked for every doc it wanted
 
 
 def _midnight(day: date) -> datetime:
@@ -457,9 +464,10 @@ def pin_of(cfg: Config, golden_day: date) -> str | None:
 def observe(cfg: Config, golden_day: date, ports: Ports, *, metric: bool = True) -> Evidence:
     """What the job sees for G; with `metric` False it reads no metricdb (before G)."""
     live, builds = ports.live_run(), tuple(ports.builds())
-    pin, text_run = pin_of(cfg, golden_day), pulled_run(cfg)
+    pin, (text_run, text_complete) = pin_of(cfg, golden_day), pulled(cfg)
     if not metric:
-        return Evidence(None, (), {}, live, builds, pin, text_run=text_run)
+        return Evidence(None, (), {}, live, builds, pin, text_run=text_run,
+                        text_complete=text_complete)
     batch = ports.metric.batch_before(_midnight(golden_day + timedelta(days=1)))
     rows = tuple(ports.metric.batch_rows(batch.id)) if batch else ()
     last = _last_day(golden_day, cfg)
@@ -468,7 +476,11 @@ def observe(cfg: Config, golden_day: date, ports: Ports, *, metric: bool = True)
                 for tag in cfg.golden.tags for team in _team_names(cfg.rank)}
     listed = frozenset(ports.listed(_lookup_spellings(rows))) if rows else frozenset()
     return Evidence(batch, rows, coverage, live, builds, pin, listed,
-                    read_snapshot(cfg, golden_day), text_run)
+                    read_snapshot(cfg, golden_day), text_run, text_complete)
+
+
+# `RankRecord.pull["status"]` of a pre-pull that raised; unlike "failed" it blocks no pull.
+PREPULL_FAILED = "prepull_failed"
 
 
 def pulls(cfg: Config) -> bool:
@@ -476,23 +488,59 @@ def pulls(cfg: Config) -> bool:
     return bool(cfg.text_index.crawlerdb_text_root)
 
 
-def pulled_run(cfg: Config) -> str | None:
-    """The live run the crawlerdb text dataset was pulled for; None without a record."""
+def pulled(cfg: Config) -> tuple[str | None, bool]:
+    """(live run the crawlerdb text dataset was pulled for, whether that pull finished)."""
     from isel.textindex import read_pull_record
 
     if not pulls(cfg):
-        return None
-    record = read_pull_record(Path(cfg.text_index.crawlerdb_text_root))
-    return record and record.get("prior_run")
+        return None, False
+    record = read_pull_record(Path(cfg.text_index.crawlerdb_text_root)) or {}
+    return record.get("prior_run"), bool(record.get("complete"))
 
 
 def pull_due(cfg: Config, record: RankRecord, ev: Evidence) -> bool:
-    """The dataset is not the live list's, and G's record has not pulled for that list.
+    """The dataset does not hold all of the live list, and no pull of it failed for G.
 
-    A pull that failed for the live run is not tried again for the same G.
+    A pull that stopped early is due again: the next one asks only for the rest. A pull
+    that failed for the live run is not tried again for the same G; a failed pre-pull
+    (`PREPULL_FAILED`) does not count, so G-1 still pulls.
     """
-    return (pulls(cfg) and ev.live is not None and ev.text_run != ev.live.label
-            and (record.pull or {}).get("run") != ev.live.label)
+    if not pulls(cfg) or ev.live is None:
+        return False
+    if ev.text_run == ev.live.label and ev.text_complete:
+        return False
+    last = record.pull or {}
+    return not (last.get("run") == ev.live.label and last.get("status") == "failed")
+
+
+def prepulls(cfg: Config, now: datetime) -> bool:
+    """A pre-pull may run at `now`: it is on, the job pulls, and `now` is no guard day."""
+    return (pulls(cfg) and cfg.rank.prepull
+            and utc(now).day not in cfg.guard.month_days)
+
+
+def prepull_due(cfg: Config, now: datetime, record: RankRecord, ev: Evidence) -> bool:
+    """Before G-1's pull time: `pull_due`, and the live run has been active long enough.
+
+    The wait lets the recrawl give text to part of a new list first, so the pre-pull
+    asks for fewer docs. After a failed pre-pull of the live list the next one waits as
+    long, so a lasting error does not hit crawlerdb at every tick.
+    """
+    if not (utc(now) < work_from(record.golden_day, cfg.rank) and prepulls(cfg, now)
+            and pull_due(cfg, record, ev) and ev.live is not None
+            and ev.live.activated_at is not None):
+        return False
+    wait = timedelta(hours=cfg.rank.prepull_after_h)
+    last = record.pull or {}
+    if last.get("run") == ev.live.label and last.get("status") == PREPULL_FAILED:
+        return utc(now) - datetime.fromisoformat(last["at"]) >= wait
+    return utc(now) - ev.live.activated_at >= wait
+
+
+def pull_until(cfg: Config, now: datetime, golden_day: date) -> datetime:
+    """When a pull at `now` must end: G-1's pull time for a pre-pull, else its build time."""
+    start = work_from(golden_day, cfg.rank)
+    return start if utc(now) < start else build_from(golden_day, cfg.rank)
 
 
 # ---------------------------------------------------------------- plan
@@ -550,13 +598,27 @@ def pick_golden_day(now: datetime, cfg: Config) -> date:
 
 
 def waiting(cfg: Config, now: datetime, record: RankRecord, scheduled: bool) -> Idle | None:
-    """Idle if the record is final, or if a scheduled tick comes before G's pull time."""
+    """Idle if the record is final, or if a scheduled tick comes before G's pull time.
+
+    Before G's pull time a tick may still pre-pull (`prepulls`); `plan` decides.
+    """
     if record.status in TERMINAL:
         return Idle(f"the record of {record.golden_day} is {record.status}")
     start = work_from(record.golden_day, cfg.rank)
-    if scheduled and utc(now) < start:
+    if scheduled and utc(now) < start and not prepulls(cfg, now):
         return Idle(f"works from {start.isoformat()}")
     return None
+
+
+def scheduled_record(cfg: Config, now: datetime) -> RankRecord:
+    """The record a scheduled tick works on: G's, or the next G's once G is final.
+
+    The next G's record takes only pre-pulls until its pull time (`plan`).
+    """
+    record = read_record(cfg, pick_golden_day(now, cfg))
+    if record.status in TERMINAL and cfg.rank.prepull and pulls(cfg):
+        return read_record(cfg, next_golden_day(record.golden_day, cfg))
+    return record
 
 
 def batch_tags(cfg: Config, ev: Evidence) -> list[str]:
@@ -715,6 +777,10 @@ def plan(cfg: Config, now: datetime, record: RankRecord, ev: Evidence, *,
     if idle is not None:
         return idle
     g, now = record.golden_day, utc(now)
+    if scheduled and now < work_from(g, cfg.rank):
+        if prepull_due(cfg, now, record, ev):
+            return Pull()
+        return Idle(f"works from {work_from(g, cfg.rank).isoformat()}")
     if scheduled and now < _midnight(g):
         if ev.live is None:
             return Idle("selectdb has no live run")
@@ -903,29 +969,38 @@ def transient(exc: BaseException) -> bool:
             and isinstance(exc.__cause__, OSError | http.client.HTTPException))
 
 
-def _pull(cfg: Config, record: RankRecord, ev: Evidence, ports: Ports) -> RankRecord:
-    """Runs G's pull; an error other than an outage is recorded, never an attempt.
+def _pull(cfg: Config, now: datetime, record: RankRecord, ev: Evidence,
+          ports: Ports) -> RankRecord:
+    """Runs G's pull or pre-pull; an error other than an outage is recorded, never an attempt.
 
     The text only adds words to docs without text: a build on an older dataset is still
-    right, so a failed pull must not cost G its rank.
+    right, so a failed pull must not cost G its rank. A failed pre-pull is marked
+    `PREPULL_FAILED`, which leaves G-1's pull due.
     """
     assert ev.live is not None, "plan pulls only with a live run"
+    until = pull_until(cfg, now, record.golden_day)
     try:
-        report = ports.pull(build_from(record.golden_day, cfg.rank))
+        report = ports.pull(until)
     except Exception as exc:
         if transient(exc):
             raise
-        log.exception("crawlerdb text pull of %s failed; the build uses the dataset it has",
-                      record.golden_day)
-        return replace(record, pull={"run": ev.live.label, "status": "failed",
-                                     "reason": _reason(exc)})
+        prepull = utc(now) < work_from(record.golden_day, cfg.rank)
+        log.exception("crawlerdb text %s of %s failed; the build uses the dataset it has",
+                      "pre-pull" if prepull else "pull", record.golden_day)
+        return replace(record, pull={"run": ev.live.label,
+                                     "status": PREPULL_FAILED if prepull else "failed",
+                                     "reason": _reason(exc), "at": utc(now).isoformat()})
     return replace(record, pull={"run": report.get("prior_run"), "status": "done",
                                  **{k: report.get(k) for k in _PULL_FIELDS}})
 
 
 def _note_skipped(cfg: Config, record: RankRecord, ev: Evidence) -> RankRecord:
-    """Marks a build on a dataset of another list when no pull of the live list ran."""
-    if not pull_due(cfg, record, ev):
+    """Marks a build on a dataset of another list when no pull of the live list ran.
+
+    A pull of the live list that stopped early keeps its record: the build uses what it
+    found.
+    """
+    if not pull_due(cfg, record, ev) or (record.pull or {}).get("run") == ev.live.label:
         return record
     assert ev.live is not None, "pull_due needs a live run"
     return replace(record, pull={"run": ev.live.label, "status": "skipped",
@@ -951,7 +1026,7 @@ def _step(cfg: Config, now: datetime, record: RankRecord, ports: Ports, clock: C
         decision = plan(cfg, now, record, ev, scheduled=scheduled)
         if isinstance(decision, Pull):
             # The next tick plans again with its own clock: a pull takes about an hour.
-            return decision, _pull(cfg, record, ev, ports)
+            return decision, _pull(cfg, now, record, ev, ports)
         if isinstance(decision, Build):
             if scheduled:
                 record = _note_skipped(cfg, record, ev)
@@ -985,6 +1060,21 @@ def _step(cfg: Config, now: datetime, record: RankRecord, ports: Ports, clock: C
             return decision, record
 
 
+def _prepull_step(cfg: Config, now: datetime, record: RankRecord,
+                  ports: Ports) -> tuple[Decision, RankRecord]:
+    """A scheduled tick before G-1's pull time: a pre-pull, or idle.
+
+    It reads only the live run and the dataset's pull record: no index, pin or metricdb.
+    """
+    text_run, text_complete = pulled(cfg)
+    ev = Evidence(None, (), {}, ports.live_run(), (), text_run=text_run,
+                  text_complete=text_complete)
+    decision = plan(cfg, now, record, ev, scheduled=True)
+    if isinstance(decision, Pull):
+        return decision, _pull(cfg, now, record, ev, ports)
+    return decision, record
+
+
 def tick(cfg: Config, ports: Ports, clock: Clock = utcnow,
          golden_day: date | None = None) -> dict[str, Any]:
     """One observe-plan-act round: for the golden day of `now`, or for `golden_day`.
@@ -992,16 +1082,27 @@ def tick(cfg: Config, ports: Ports, clock: Clock = utcnow,
     A final record and a busy lock idle without reading a database; before G the tick
     reads no metricdb. Otherwise it builds, refuses, shadows or writes as `plan` says. A
     `transient` error defers to the next tick; any other exception counts an attempt,
-    and at `rank.max_attempts` the record is `failed`.
+    and at `rank.max_attempts` the record is `failed`. A scheduled tick before G-1's pull
+    time only pre-pulls (`_prepull_step`): its errors are logged and never count an
+    attempt, so days of pre-pull ticks cannot fail G before its build.
     """
     now = clock()
     scheduled = golden_day is None
     g = pick_golden_day(now, cfg) if scheduled else golden_day
     try:
         with file_lock(rank_dir(cfg) / "lock"):
-            record = read_record(cfg, g)
+            record = scheduled_record(cfg, now) if scheduled else read_record(cfg, g)
+            g = record.golden_day
             decision: Decision | None = waiting(cfg, now, record, scheduled)
-            if decision is None:
+            if decision is None and scheduled and utc(now) < work_from(g, cfg.rank):
+                try:
+                    decision, record = _prepull_step(cfg, now, record, ports)
+                except Exception as exc:
+                    if not transient(exc):
+                        log.exception("pre-pull tick of %s failed", g)
+                    decision = Idle(f"pre-pull deferred: {_reason(exc)}")
+                _save(cfg, record)
+            elif decision is None:
                 try:
                     decision, record = _step(cfg, now, record, ports, clock, scheduled)
                 except Exception as exc:
@@ -1060,9 +1161,19 @@ def dry_run(cfg: Config, ports: Ports, clock: Clock = utcnow,
         "batch_id": ev.batch and ev.batch.id, "live_run": ev.live and ev.live.label,
         "pinned": ev.pin, "index": pin and pin.index,
         "index_fresh": fresh(ev, build_from(g, cfg.rank)),
-        "crawlerdb_text": {"dataset_run": ev.text_run, "pull_due": pull_due(cfg, record, ev),
+        "crawlerdb_text": {"dataset_run": ev.text_run, "dataset_complete": ev.text_complete,
+                           "pull_due": pull_due(cfg, record, ev),
                            "pull": record.pull},
     }
+    nxt = scheduled_record(cfg, now) if golden_day is None else record
+    if nxt.golden_day != g:
+        # Once G is final a scheduled tick pre-pulls for the next G (`_prepull_step`).
+        text_run, text_complete = pulled(cfg)
+        pre = Evidence(None, (), {}, ev.live, (), text_run=text_run,
+                       text_complete=text_complete)
+        out["prepull"] = {"golden_day": nxt.golden_day.isoformat(),
+                          "work_from": work_from(nxt.golden_day, cfg.rank).isoformat(),
+                          "due": prepull_due(cfg, now, nxt, pre), "pull": nxt.pull}
     if ev.rows and pin is not None:
         search, tags = _search_on(ports, pin.index), batch_tags(cfg, ev)
         out["measured"] = tag_results(count_ranks(ev.rows, search, tags, cfg.rank), ev)
