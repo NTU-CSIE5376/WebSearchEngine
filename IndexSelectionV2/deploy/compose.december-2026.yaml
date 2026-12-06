@@ -7,6 +7,9 @@
 #   refresh: once, after the Dec 1 cycle is done and before Dec 6 02:15 UTC (DESIGN §11):
 #     docker compose --env-file ~/isel/compose.env -f deploy/compose.compute.yaml \
 #       -f deploy/compose.december-2026.yaml --profile refresh up -d refresh
+#   delta:   before Dec 7 09:10 UTC, to dry-run the lane on Dec 7 (G-1 of Dec 8):
+#     docker compose --env-file ~/isel/compose.env -f deploy/compose.compute.yaml \
+#       -f deploy/compose.december-2026.yaml --profile delta up -d delta
 #   Check it through the refresh service, which has the overlay (the isel service has not):
 #     docker compose ... -f deploy/compose.december-2026.yaml run --rm refresh refresh --status
 # Without it refresh makes the Dec 16 list instead of Dec 8's and Dec 15's, and the rank
@@ -19,6 +22,10 @@ services:
                  "--config", "/app/config/text_index/host2.toml",
                  "--config", "/app/config/december-2026.toml"]
   refresh:
+    entrypoint: ["isel", "--config", "/app/config/isel.toml",
+                 "--config", "/app/config/container.toml",
+                 "--config", "/app/config/december-2026.toml"]
+  delta:
     entrypoint: ["isel", "--config", "/app/config/isel.toml",
                  "--config", "/app/config/container.toml",
                  "--config", "/app/config/december-2026.toml"]

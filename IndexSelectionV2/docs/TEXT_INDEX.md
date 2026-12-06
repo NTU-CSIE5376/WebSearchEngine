@@ -208,6 +208,10 @@ same day.
   list and the live run has been active `rank.prepull_after_h` (6 h), so the recrawl has
   given text to part of a new list first. A pre-pull ends by the next G-1's
   `rank.pull_start`, reads no metricdb and records its outcome in the next G's `pull`.
+  While `delta.mode` is not "off", none runs on the lane's day from `delta.scan_start`
+  to `delta.publish_by`, and one that starts before ends at `delta.scan_start`: the
+  lane's scan, a dry run's too, reads crawlerdb alone. A list swapped in on G-2, as in
+  December, still pre-pulls on G-1 morning.
   These ticks read only the live run and the dataset's pull record, and an error in
   them is logged and never counts an attempt, so days of pre-pull ticks cannot fail
   the next G. A pre-pull that raises is recorded as `prepull_failed`: the next one of
@@ -232,7 +236,10 @@ same day.
   A swap before `rank.build_start` changes the live run, so the job pulls again. A G
   that reads the list of the previous G, which the dataset already holds, does not
   pull. In December 2026 refresh swaps by G-1 15:00 (`refresh.swap_margin_min`), so the
-  pull and the build see G's final list. `--golden-day` never pulls.
+  pull and the build see G's final list. The delta lane (`docs/DESIGN.md` §12) swaps on
+  G-1 before `rank.pull_start`, so the pull and the build use its list, with the pages
+  first fetched after the snapshot. The December overlay only dry-runs the lane on Dec 7.
+  `--golden-day` never pulls.
 - **Which index.** From G's midnight the job pins G's index: the newest build of the
   live list that started before G. The pin is a file, `work/text_index/pins/<index>.json`,
   written under the build lock after checking that the index exists. Every build keeps

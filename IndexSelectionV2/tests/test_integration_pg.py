@@ -35,7 +35,7 @@ from isel.golden import golden_table, pull_golden
 from isel.io import write_parquet_atomic
 from isel.manifest import write_run
 from isel.pg import ReadGuard, ReadOnlyViolation, open_metricdb
-from isel.publish import load_selection, rollback, swap, verify_live
+from isel.publish import _drop_unswapped, load_selection, rollback, swap, verify_live
 from isel.recrawl import (
     CrawlerApi,
     _refresh_best_rank,
@@ -1841,3 +1841,105 @@ def test_the_rank_write_checks_the_snapshot_under_lock_as_isel_rank(cfg, rankdb,
     with psycopg.connect(os.environ[cfg.rank.writer_dsn_env]) as conn, \
             pytest.raises(psycopg.errors.InsufficientPrivilege):
         conn.execute("UPDATE metric_url SET is_indexed = true")
+
+
+def _delta_run(cfg, work, live_dir, urls, run_id):
+    """A run `isel.delta` derives from `live_dir`: its facts, one more URL, one fewer."""
+    con = duckdb.connect()
+    con.register("rows", pa.table({
+        "url": urls, "crawl_shard": pa.array([0] * len(urls), pa.int16()),
+        "domain_id": pa.array([1] * len(urls), pa.int64()),
+        "score": [float(len(urls) - i) for i in range(len(urls))],
+        "reason": pa.nulls(len(urls), pa.list_(pa.string()))}))
+    live = json.loads((live_dir / "_MANIFEST.json").read_text())
+    facts = {k: live[k] for k in ("scope", "k", "candidates", "tau", "model_dir",
+                                  "snapshot_at", "target_batch", "model_meta")}
+    sel = work / "delta" / "scan" / "selection"
+    write_run(cfg, con, "SELECT * FROM rows", sel, run_id,
+              {**facts, "derived_from": live_dir.name.removeprefix("run="), "admitted": 1,
+               "pushed_out": 1, "code_version": "test"}, parent_dir=live_dir)
+    return sel / f"run={run_id}"
+
+
+def _cycle_selection(cfg, work, run_id, urls, snapshot_at):
+    run_dir = _selection(cfg, work, run_id, urls)
+    meta = json.loads((run_dir / "_MANIFEST.json").read_text())
+    meta["snapshot_at"] = snapshot_at.isoformat()
+    (run_dir / "_MANIFEST.json").write_text(json.dumps(meta))
+    from isel.manifest import validate_run
+    validate_run(run_dir)
+    return run_dir
+
+
+def _labels(admin):
+    """The live run's label and the label of the run in selected_urls_prev."""
+    (live,) = admin.execute("SELECT run_label FROM model_runs WHERE status = 'live'").fetchone()
+    prev = admin.execute("SELECT DISTINCT m.run_label FROM selected_urls_prev p "
+                         "JOIN model_runs m ON m.id = p.run_id").fetchall()
+    return {"live": live, "prev": prev[0][0] if prev else None}
+
+
+def test_delta_publish_swaps_the_derived_run_in_and_syncs_the_recrawl(selectdb, tmp_path,
+                                                                      stub):
+    from isel import delta
+    from isel.schedule import cycle_at
+
+    cfg = replace(_recrawl_cfg(selectdb, tmp_path, stub), "delta", mode="publish")
+    # OPEN is 10-15 12:00, G-1 of the 10-16 golden day; the live run is this cycle's.
+    snapshot = cycle_at(OPEN, cfg).start_at + timedelta(hours=1)
+    _setup(cfg)
+    admin = _admin(cfg)
+    try:
+        r1 = _cycle_selection(cfg, tmp_path, "r1", [A1, A2, B1], snapshot)
+        loaded = load_selection(cfg, admin, r1, tmp_path)
+        assert swap(cfg, admin, loaded["db_run_id"], now=lambda: OPEN)["swapped"]
+        # Its own connection: a sync holds its instance lock until the session ends.
+        first = _admin(cfg)
+        try:
+            sync(cfg, first, now=lambda: OPEN)
+        finally:
+            first.close()
+        live = delta.read_live(cfg)
+        assert (live.label, live.cutoff_at) == ("r1", snapshot)
+        d1 = _delta_run(cfg, tmp_path, r1, [A1, C1, A2], "r2")
+
+        # A loaded run never swapped in belongs to someone else: the lane leaves it be.
+        _cycle_selection(cfg, tmp_path, "r9", [A1, A2, B1], snapshot)
+        load_selection(cfg, admin, tmp_path / "full" / "selection" / "run=r9", tmp_path)
+        out = tmp_path / "delta" / "scan"
+        with pytest.raises(delta.DeltaRefused, match="never swapped in"):
+            delta.publish_delta(cfg, live, d1, out, clock=lambda: OPEN)
+        assert delta.unswapped_runs(admin) == 1
+        # Refused before the load: the run stays in the scan, never in full/selection.
+        assert d1.is_dir() and not (tmp_path / "full" / "selection" / "run=r2").exists()
+        _drop_unswapped(admin)                         # its owner gives it up
+
+        # A load that ends at publish_by drops its table: the live list stays r1.
+        late = iter([OPEN, OPEN.replace(hour=14, minute=30)])
+        with pytest.raises(delta.DeltaRefused, match="publishes nothing from"):
+            delta.publish_delta(cfg, live, d1, out, clock=lambda: next(late))
+        assert delta.unswapped_runs(admin) == 0
+        # A run loaded and then refused is moved aside: no later select-full takes it.
+        assert (out / "rejected" / "run=r2").is_dir()
+        assert not (tmp_path / "full" / "selection" / "run=r2").exists()
+        assert _labels(admin)["live"] == "r1"
+
+        # The dropped label stays taken (abandoned): a rerun derives a run of its own.
+        d1 = _delta_run(cfg, tmp_path, r1, [A1, C1, A2], "r3")
+        result = delta.publish_delta(cfg, live, d1, out, clock=lambda: OPEN)
+        assert result["swap"]["swapped"] and result["sync"]["dropped"] == 1
+        assert result["run_dir"] == str(tmp_path / "full" / "selection" / "run=r3")
+        assert not d1.exists()
+        assert _labels(admin) == {"live": "r3", "prev": "r1"}
+        (cutoff,) = admin.execute("SELECT cutoff_datetime FROM model_runs "
+                                  "WHERE run_label = 'r3'").fetchone()
+        assert cutoff == snapshot                     # the cycle stays the same
+        assert _doc(admin, B1, "rank") == (None,)     # pushed out: off the recrawl list
+        assert _doc(admin, C1, "state")[0] == "pending"
+        assert [r[0] for r in admin.execute(
+            "SELECT url FROM selected_urls_current ORDER BY score DESC")] == [A1, C1, A2]
+        # A delta run cannot be the base of another.
+        with pytest.raises(delta.DeltaRefused, match="a delta run already"):
+            delta._check(cfg, OPEN, delta.read_live(cfg), publish=False)
+    finally:
+        admin.close()

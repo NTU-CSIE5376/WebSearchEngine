@@ -31,3 +31,9 @@ swap_margin_min = 540                    # swap_by = G-1 15:00 = rank.pull_start
                                          # A cycle that misses it ends skipped_late and G
                                          # keeps the previous list; a swap after ~22:50
                                          # would leave G no index of its list (refused)
+
+[delta]
+mode = "dry_run"                         # Dec 7: a shadow run on the Dec 8 list, no swap;
+                                         # refused if that cycle has not swapped by 09:10.
+                                         # Set "publish" for Dec 14 (G-1 of Dec 15) only
+                                         # once the Dec 8 shadow checks out
