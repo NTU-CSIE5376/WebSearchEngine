@@ -3,6 +3,7 @@ build` first, then `pytest -m opensearch`."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import socket
 import subprocess
@@ -16,11 +17,20 @@ import pyarrow as pa
 import pytest
 from conftest import ROOT, replace, small_cfg
 
+from isel import ltr
 from isel.crawlerdbtext import CRAWLERDB_TEXT_SCHEMA
 from isel.golden import GOLDEN_SCHEMA, golden_path
 from isel.io import write_parquet_atomic
 from isel.recrawl import TEXT_SCHEMA
-from isel.textindex import OpenSearch, build, evaluate_golden, query_body, search
+from isel.textindex import (
+    OpenSearch,
+    TextIndexError,
+    build,
+    evaluate_golden,
+    msearch,
+    query_body,
+    search,
+)
 from isel.urlnorm import canonicalize, md5_number_lower, url_words
 
 pytestmark = pytest.mark.opensearch
@@ -395,3 +405,49 @@ def test_a_doc_without_a_page_is_found_by_its_crawlerdb_title_and_anchor(node, t
                          golden_path(cfg.work_dir))
     measured = evaluate_golden(cfg, client, 20)["all"]
     assert (measured["presence"], measured["recall_pairs"]) == (1.0, 1.0)
+
+
+def test_the_ltr_pools_and_field_scores_on_eight_shards(node, tmp_path):
+    # Host2's shard count: the deep pool's window is then at the node's limit of 10,000.
+    recipe = ltr.Recipe(
+        fields=("title^2", "description", "body", "url_words^2", "anchor"),
+        minimum_should_match="2<75%", pools=(ltr.Pool(0.3, 4500), ltr.Pool(1.0, 80000)),
+        pool_k=200, host_cap=3, score_digits=4, title_chars=300, lang_top=20, history_batch=21,
+        ngrams=(2, 4), neighbours=50, min_similarity=0.1, script_pseudo=50.0)
+    docs = [(f"https://h{n}.example.org/zebra-{n}", "en", f"Zebra crossing number {n}",
+             "Stripes" if n % 2 else None, "zebra " * (n % 5) + "crossing road") for n in range(40)]
+    partial = ("https://partial.example.org/", "en", "Zebra", None, "Only one of three words.")
+    root = tmp_path / "text"
+    write_parquet_atomic(_text([*docs, partial], datetime(2026, 10, 20, tzinfo=UTC)),
+                         root / "job-1.parquet")
+    ids = {d[0]: str(md5_number_lower(canonicalize(d[0]))) for d in [*docs, partial]}
+    prior = tmp_path / "list" / "run.parquet"
+    write_parquet_atomic(pa.table({
+        "doc_id": pa.array([int(i) for i in ids.values()], pa.uint64()),
+        "rank": pa.array(range(len(ids)), pa.int64()), "url": list(ids)}), prior)
+    cfg = replace(small_cfg(tmp_path / "work"), "text_index", url=node, lease_wait_s=90.0,
+                  alias="isel-text-ltr", shards=8, prior_file=str(prior),
+                  settings_file=str(ROOT / "config/text_index/icu.json"))
+    client, t = OpenSearch(node, 60.0, 2, 1.0), cfg.text_index
+    index = build(cfg, client, root, datetime(2026, 10, 28, tzinfo=UTC))["index"]
+
+    keyword = "zebra crossing number"
+    tokens, cands = ltr.candidates(client, t, recipe, index, keyword)
+    assert tokens == ["zebra", "crossing", "number"]
+    # 75 % of three words is two, so the page with one of them is no candidate.
+    assert {c.id for c in cands} == {ids[d[0]] for d in docs}
+    assert sorted(c.first_pos for c in cands) == list(range(40))
+    # The best weighted field is the score of the formula's own text query.
+    plain = query_body(dataclasses.replace(t, prior_boost=0.0, fetch_k=100,
+                                           fields=list(recipe.fields)), keyword)
+    scored = {h["_id"]: h["_score"] for h in msearch(client, index, [plain])[0]}
+    for c in cands:
+        title, description, body, url, anchor = c.bm25
+        assert max(2 * title, description, body, 2 * url, anchor) == pytest.approx(
+            scored[c.id], abs=3e-4)
+    assert all(c.prior > 0 and c.title.startswith("Zebra") and c.lang == "en" for c in cands)
+
+    # With fewer shards the deep pool passes the limit: an error, not a shorter window.
+    with pytest.raises(TextIndexError) as err:
+        ltr.candidates(client, dataclasses.replace(t, shards=7), recipe, index, keyword)
+    assert err.value.status == 400

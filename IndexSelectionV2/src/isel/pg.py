@@ -118,10 +118,12 @@ def connect(dsn: str, *, app_name: str, session: Mapping[str, str],
 
 
 _LOST_ERRORS = (psycopg.errors.AdminShutdown, psycopg.errors.CrashShutdown,
-                psycopg.errors.CannotConnectNow, psycopg.errors.TooManyConnections)
+                psycopg.errors.CannotConnectNow, psycopg.errors.TooManyConnections,
+                psycopg.errors.IdleSessionTimeout)
 # libpq gives a refusal at connect as text only, without a SQLSTATE.
 _PASSING_FATALS = ("the database system is", "too many clients",
-                   "connection slots are reserved", "due to administrator command")
+                   "connection slots are reserved", "due to administrator command",
+                   "due to idle-session timeout")
 _FATAL = re.compile(r"FATAL:\s+(.*)")
 
 

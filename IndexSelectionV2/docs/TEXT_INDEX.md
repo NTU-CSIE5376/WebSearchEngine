@@ -258,6 +258,42 @@ same day.
   counts in the record: indexed as Metric reads it (a lookup URL in
   `selected_urls_current`), ranked on G's index. Shards are unknown then, so only the
   total. It writes nothing to metricdb.
+- **The learned re-ranking** (`isel.ltr`, `[ltr]`; off by default). With `ltr.mode`
+  "shadow" or "on", a step before the shadow ranks the whole batch twice: by the
+  `text_index` formula, as above, and by the first of `ltr.bundles` that works. Both top
+  10s go into one file, `work/rank/<G>.tops.parquet`, with the scorer that is official:
+  the bundle with "on", the formula with "shadow". The shadow counts and the write read
+  that file, and the record's `ltr` holds the other scorer's counts, so every G measures
+  both.
+  - *Candidates*: the union of two searches of 200 hits that share the formula's fields
+    and ask for 75 % of the words of a keyword of three or more. One scales BM25 by the
+    list rank over the best 4,500, the other, with a larger weight, over the best 80,000.
+    At 8 shards that is 10,000 per shard, OpenSearch's limit; fewer shards answer 400.
+  - *Features*: BM25 per field, words in title and URL, list rank, URL shape, language;
+    the hosts and paths Google showed for golden keywords up to batch 21; the page's
+    inlinks in `work/full/export`, read under the shared work lock.
+  - *A bundle* is a directory of `work/ltr`: the models, the history and `meta.json`,
+    which holds the candidate and feature settings and each file's sha256. Its name ends
+    in the hash of `meta.json`, so the config pins every byte. Put the bundle without
+    the link features second: it needs no export.
+  - *Failures*: a missing or changed file, no finished export, an HTTP error, or a
+    feature whose mean moved more than `ltr.max_drift` training standard deviations
+    passes the whole batch to the next bundle, and at last to the formula. The reasons
+    are in `ltr.failed`, and no attempt is used. A node that does not answer, a 429 or
+    503, or a refresh step that holds the work lock defers G instead, until
+    `ltr.give_up_h` after the guard window. The formula's ranking is saved first, as a
+    draft, so a deferred G does not search it again. The draft also counts the processes
+    that died in a bundle (an OOM kill, a recreated container); after
+    `rank.max_attempts` of them the bundle is passed over. A node that never answers
+    again leaves G pending, as it does without the re-ranking.
+  - *Time*: the step takes minutes, so the job reads metricdb, the list and the index
+    again after it, and only then saves the snapshot. Do not swap or roll back the list
+    before G's record is `done`: the job would refuse G.
+  - *Once the file names its official scorer*, G keeps it: a changed config, a deleted
+    bundle or a crash after the commit gives the same numbers without a search. A G whose
+    write began without the file keeps the formula. To rank a G again, delete its
+    `.tops.parquet` and `.snapshot.json` before its record is final. A damaged file uses
+    an attempt.
 - **Snapshot.** Metric records no measurement id: a strategy rerun deletes a keyword's
   `metric_url` rows and inserts new ones (new ids, flags false, `shard_id` NULL), and a
   re-measure rewrites the flags in place. So before it ranks, the job needs:
@@ -330,7 +366,8 @@ same day.
 - **State.** `work/rank/<G>.json` holds `pending`, `done`, `refused` or `failed`, the
   shadow counts, the written counts, the snapshot's sha256 and G-1's `pull` (`run`,
   `status`, the reason or the counts); `<G>.snapshot.json` the
-  snapshot; `<G>.ranked.parquet` each row's flags. Every step can run again after a
+  snapshot; `<G>.ranked.parquet` each row's flags; `<G>.tops.parquet`, with the
+  re-ranking, both top 10s. Every step can run again after a
   crash and gives the same values. A G that stays `pending` keeps its pin; delete the
   pin file by hand to let a build drop the index.
 - `--dry-run` prints what a tick would do, every refusal reason, the coverage rows still
@@ -822,7 +859,9 @@ It holds. The other scripts of batch 20 pass only because the upper bound is exa
   features, 5 folds by keyword, gives 0.423 on batch 20 and 0.386 on batch 21, against 0.429 and
   0.389 (−0.006 [−0.022, +0.010] and −0.004 [−0.026, +0.020]). This was one exploratory
   configuration, without per-field BM25 or anchor text. List rank, model score and BM25
-  position took 60 % of the gain; title and URL coverage took 6 %.
+  position took 60 % of the gain; title and URL coverage took 6 %. With per-field BM25,
+  the hosts of past golden keywords and wider candidates it did win in December: see
+  "Decision", 2026-12-10.
 
 - **Build.** 52,044,958 docs in 3.4 h: 2.6 h of load at 5,486 docs/s, the rest merge. 43.6 GB,
   837 bytes per doc, against about 824 for the 51.2M index. All docs have a rank. With both
@@ -938,6 +977,27 @@ batches.
 +0.017 over the 11-07 ranking, offline and online. It was chosen on dev only, before batch 22
 exists. Batch 22 is read once: the ranking stays if the 95 % interval of its gain over the
 11-07 ranking is above 0, and else goes back to `"total"`, 1.7372 and 1,500, with no rebuild.
+
+**A learned re-ranking, 2026-12-10: built, off until it is switched on.** LightGBM
+`lambdarank` over the candidates and features of "The rank job": 31 leaves, 500 trees,
+learning rate 0.05, truncation 100, six seeds summed, at most 3 hits per host. Official
+RankCov, in percent of the batch's distinct golden URLs, on the Dec 8 index; the interval
+resamples keywords:
+
+| Batch | Formula | Re-ranking | Gain | Without link features |
+|---|---|---|---|---|
+| Dec 1, 5 folds by keyword, two seeds | 11.41 | 15.22 | +3.81 [+3.42, +4.19] | 14.91 |
+| Dec 8 head, trained on Dec 1 | 10.94 | 14.53 | +3.59 [+3.05, +4.14] | 14.22 |
+
+- The settings were chosen on the Dec 1 folds. Earlier experiments had read Dec 8, so its
+  gain may be slightly high. Dec 15 is the first clean read.
+- The history is frozen at batch 21. With batches 22 and 23 added, Dec 8 does not change
+  (0.00 [−0.12, +0.12]). Keywords that repeat word for word give 0.43 points of Dec 8.
+- No gain: phrase queries (0.00), the host's link totals (−0.01), the formula's own hits as
+  a third pool (0.00), BM25 of anchor and description as features of their own (−0.05).
+- A bundle fits the index it was trained on. On a 1.59M-page index the list rank feature
+  moved 0.97 standard deviations, and `ltr.max_drift` refused both bundles. So run
+  `rank --dry-run` with the bundles on each new index before G.
 
 ## Found on the way
 
@@ -1134,3 +1194,7 @@ Scripts (sha256 prefix), kept outside the repo:
 | `rk_deep.py` | `d1d9dc36c01e95a0` | the sum, the scale and the strong matches at windows 1,500 to 10,000, on dev |
 | `rk_online_deep.py` | `39c615abda7778f5` | the scale at deeper windows online, with latency, on dev |
 | `rk_deep_groups.py` | `9b7e99ecedb34320` | H/F by list rank, script and tokens for the sum at 1,500 and the scale at 4,500 |
+| `pool.py` | `204b106ae0065e3d` | the candidates and per-field BM25 of every Dec 1 and Dec 8 keyword, from the Dec 8 index |
+| `ltr_data.py` | `e366e6a2f26eb915` | these candidates as `isel.ltr` features, checked against the study's own feature code |
+| `ltr_train.py` | `92734361a41caa2c` | the folds, the Dec 8 read and the bundles of the learned re-ranking |
+| `e2e/cases.py` | `7893e159c496f063` | `isel rank` against recorded production answers and a real 8-shard node, failures included |

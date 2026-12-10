@@ -76,6 +76,15 @@ SHADOW = {"head": {"pairs_found": 3, "pairs_total": 5, "total": 4, "indexed_num"
                      "indexed_rate": 1.0, "ranked_num": 1, "ranked_rate": 1.0}}
 
 
+# The learned re-ranking's top k: it finds b.com/y for "alpha" and loses gamma's e.com/q.
+LTR_TOP = {"alpha": ["https://b.com/y", "https://c.com/z", "https://a.com/x"],
+           "beta": ["https://f.com/other"],
+           "gamma": ["https://f.com/other"]}
+LTR_RANKED = {("head", "total"): 3, ("head", "a"): 1, ("head", "b"): 2,
+              ("random", "total"): 0, ("random", "a"): 0, ("random", "b"): 0}
+LINKS, HIST = "20261112-0123456789ab", "20261112-ba9876543210"
+
+
 def _doc_id(url):
     return str(md5_number_lower(canonicalize(url)))
 
@@ -173,6 +182,9 @@ class World:
         self.pull_error = None
         self.pull_complete = True
         self.on_search = None      # called with the number of searches so far
+        self.reranks = []          # the bundle of each re-ranking
+        self.rerank_errors = {}    # bundle -> the error it raises
+        self.on_rerank = None
         self.search_count = 0
         self.client = textindex.OpenSearch(stub.url, 5.0, 0, 0.0)
 
@@ -219,7 +231,15 @@ class World:
                      listed=lambda urls: {u for u in urls if u in self.listed},
                      pin=lambda index, holder: textindex.pin(self.cfg, self.client, index,
                                                              holder),
-                     pull=pull)
+                     pull=pull, rerank=self.rerank)
+
+    def rerank(self, bundle, index, keywords):
+        self.reranks.append(bundle)
+        if self.on_rerank is not None:
+            self.on_rerank()
+        if bundle in self.rerank_errors:
+            raise self.rerank_errors[bundle]
+        return {kw: [_doc_id(u) for u in LTR_TOP[kw]] for kw in keywords}, {"candidates": 9}
 
     def tick(self, now, golden_day=None):
         clock = Clock(now)
@@ -589,6 +609,7 @@ def test_a_failure_that_names_a_dsn_records_only_the_exception_class(world):
 
 @pytest.mark.parametrize("outage", [
     psycopg.errors.AdminShutdown("terminating connection due to administrator command"),
+    psycopg.errors.IdleSessionTimeout("terminating connection due to idle-session timeout"),
     textindex.TextIndexError("GET /_alias/isel-text: ConnectionRefusedError()"),
     LockBusy("another process holds text_index/build.lock"),
 ])
@@ -1110,3 +1131,290 @@ def test_the_delta_lane_day_prepulls_outside_the_lane_window(pulling, mode, hhmm
     w.cfg = replace(w.cfg, "delta", mode=mode)
     end = _lane_at(w.cfg, until) if until else NEXT_PULL
     assert w.tick(_lane_at(w.cfg, hhmm))["decision"] == "pull" and w.pulls == [end]
+
+
+# ---------------------------------------------------------------- the learned re-ranking
+
+
+def _ltr(w, mode="on", bundles=(LINKS, HIST)):
+    w.cfg = replace(w.cfg, "ltr", mode=mode, bundles=list(bundles))
+
+
+@pytest.fixture
+def ltr_world(world):
+    _ltr(world)
+    _built(world)
+    return world
+
+
+def _head(counts):
+    return counts["head"]["teams"]["total"]["ranked_num"]
+
+
+def test_ltr_on_writes_the_re_ranking_and_records_the_formula(ltr_world):
+    w = ltr_world
+    assert w.tick(MEASURE)["decision"] == "measurewrite"
+    assert w.ranked() == LTR_RANKED
+    assert w.metric.is_ranked == {1: True, 2: True, 3: True, 4: False, 5: False, 6: False}
+    record = w.record()
+    assert (record.status, record.attempts) == (Status.DONE, 0)
+    assert record.shadow["head"]["ranked_num"] == 3 and _head(record.tags) == 3
+    assert (record.ltr["official"], record.ltr["failed"], record.ltr["candidates"]) == (
+        LINKS, {}, 9)
+    compared = record.ltr["compared"]
+    assert compared["scorer"] == rankjob.FORMULA
+    assert compared["shadow"] == SHADOW and _head(compared["tags"]) == RANKED["head", "total"]
+    # The shadow and the write share one ranking of the batch by each scorer.
+    assert w.reranks == [LINKS] and len(w.searched()) == len(TOP)
+    assert RankRecord.from_json(record.to_json()) == record
+
+
+def test_ltr_shadow_writes_the_formula_and_records_the_re_ranking(ltr_world):
+    w = ltr_world
+    _ltr(w, "shadow")
+    w.tick(MEASURE)
+    record = w.record()
+    assert w.ranked() == RANKED and record.shadow == SHADOW
+    assert record.ltr["official"] == rankjob.FORMULA
+    assert record.ltr["compared"]["scorer"] == LINKS
+    assert _head(record.ltr["compared"]["tags"]) == LTR_RANKED["head", "total"]
+
+
+def test_without_ltr_g_leaves_no_trace_of_it(world):
+    _built(world)
+    world.tick(MEASURE)
+    assert world.record().ltr is None and world.reranks == []
+    assert not rankjob.tops_path(world.cfg, G).exists()
+
+
+def test_a_bundle_that_fails_passes_the_whole_batch_to_the_next(ltr_world):
+    w = ltr_world
+    w.rerank_errors = {LINKS: RuntimeError("no finished export")}
+    w.tick(MEASURE)
+    record = w.record()
+    assert w.reranks == [LINKS, HIST] and w.ranked() == LTR_RANKED
+    assert record.ltr["official"] == HIST
+    assert record.ltr["failed"] == {LINKS: "RuntimeError: no finished export"}
+
+
+def test_when_every_bundle_fails_the_whole_batch_keeps_the_formula(ltr_world):
+    w = ltr_world
+    w.rerank_errors = {LINKS: textindex.TextIndexError("HTTP 400", 400), HIST: MemoryError()}
+    w.tick(MEASURE)
+    record = w.record()
+    assert (record.status, record.attempts) == (Status.DONE, 0)
+    assert w.ranked() == RANKED and record.shadow == SHADOW
+    assert record.ltr["official"] == rankjob.FORMULA and set(record.ltr["failed"]) == {LINKS, HIST}
+    assert "compared" not in record.ltr
+
+
+def _no_answer():
+    error = textindex.TextIndexError("POST /i/_msearch: TimeoutError()")
+    error.__cause__ = TimeoutError()
+    return error
+
+
+@pytest.mark.parametrize("outage", [_no_answer(), LockBusy("a refresh step"),
+                                    textindex.TextIndexError("msearch: rejected", 429)])
+def test_an_outage_of_the_re_ranking_defers_g_until_give_up(ltr_world, outage):
+    w = ltr_world
+    w.rerank_errors = {LINKS: outage}
+    for n in range(w.cfg.rank.max_attempts + 1):
+        out = w.tick(MEASURE + timedelta(minutes=10 * n))
+        assert out["decision"] == "idle" and out["why"].startswith("deferred")
+    assert (w.record().status, w.record().attempts) == (Status.PENDING, 0)
+    assert w.metric.writes == 0 and set(w.reranks) == {LINKS}
+    # Past the deadline the outage counts as a failure: the next bundle ranks G.
+    w.tick(MEASURE + timedelta(hours=w.cfg.ltr.give_up_h))
+    assert w.record().status is Status.DONE and w.record().ltr["official"] == HIST
+
+
+def test_an_outage_that_ends_leaves_g_on_the_best_bundle(ltr_world):
+    w = ltr_world
+    w.rerank_errors = {LINKS: LockBusy("a refresh step")}
+    w.tick(MEASURE)
+    w.rerank_errors = {}
+    w.tick(MEASURE + timedelta(minutes=10))
+    assert w.record().ltr["official"] == LINKS and w.ranked() == LTR_RANKED
+
+
+def test_an_error_of_the_formula_uses_an_attempt_with_ltr_on_too(ltr_world):
+    w = ltr_world
+    w.stub.fail = ["_search"]
+    w.tick(MEASURE)
+    assert w.record().attempts == 1 and w.reranks == [] and w.metric.writes == 0
+
+
+def test_a_replay_past_commit_writes_the_saved_ranking_whatever_changed_since(ltr_world):
+    w = ltr_world
+    w.metric.crash_after_commit = True
+    w.tick(MEASURE)
+    assert w.record().status is Status.PENDING and w.ranked() == LTR_RANKED
+    searches = len(w.searched())
+    _ltr(w, "off", [])
+    w.rerank_errors = {LINKS: RuntimeError("the bundle is gone")}
+    w.tick(MEASURE + timedelta(minutes=10))
+    record = w.record()
+    assert record.status is Status.DONE and record.ltr["official"] == LINKS
+    assert w.ranked() == LTR_RANKED and w.metric.writes == 2
+    assert len(w.searched()) == searches and w.reranks == [LINKS]
+
+
+def test_saved_tops_of_other_keywords_or_another_index_are_made_again(ltr_world):
+    w = ltr_world
+    index, = w.stub.indices
+    keywords = {kw: ["1"] for kw in TOP}
+    for tops in (rankjob.Tops(index, {"formula": {"alpha": ["1"]}, LINKS: {"alpha": ["1"]}}, LINKS),
+                 rankjob.Tops("isel-text-old", {"formula": keywords, LINKS: keywords}, LINKS)):
+        rankjob.save_tops(w.cfg, G, tops)
+        assert rankjob.read_tops(w.cfg, G) == tops
+        (w.cfg.work_dir / "rank" / f"{G}.json").unlink(missing_ok=True)
+        (w.cfg.work_dir / "rank" / f"{G}.snapshot.json").unlink(missing_ok=True)
+        w.tick(MEASURE)
+        assert w.record().status is Status.DONE and w.ranked() == LTR_RANKED
+        assert rankjob.read_tops(w.cfg, G).index == index
+
+
+def test_an_outage_keeps_the_formulas_ranking(ltr_world):
+    # The node restarts during the re-ranking and answers 503 for a while after it. The
+    # formula already ranked the batch, so no search of it can use up G's attempts.
+    w = ltr_world
+    w.rerank_errors = {LINKS: _no_answer()}
+    w.tick(MEASURE)
+    assert rankjob.read_tops(w.cfg, G).official is None and len(w.searched()) == len(TOP)
+    w.stub.failed_shards = 1
+    w.rerank_errors = dict.fromkeys((LINKS, HIST), textindex.TextIndexError("no shard", 503))
+    for n in range(1, w.cfg.rank.max_attempts + 2):
+        w.tick(MEASURE + timedelta(minutes=10 * n))
+    assert (w.record().status, w.record().attempts) == (Status.PENDING, 0)
+    w.tick(MEASURE + timedelta(hours=w.cfg.ltr.give_up_h))
+    assert w.record().status is Status.DONE and w.ranked() == RANKED
+    assert len(w.searched()) == len(TOP)
+
+
+def test_a_bundle_that_kills_the_process_is_passed_over(ltr_world):
+    w = ltr_world
+
+    def killed():
+        if w.reranks[-1] == LINKS:
+            raise KeyboardInterrupt      # like an OOM kill: no `except Exception` sees it
+
+    w.on_rerank = killed
+    for n in range(w.cfg.rank.max_attempts):
+        with pytest.raises(KeyboardInterrupt):
+            w.tick(MEASURE + timedelta(minutes=10 * n))
+        # An outage in between ends a re-ranking, so it is not counted as a death.
+        w.on_rerank, w.rerank_errors = None, {LINKS: LockBusy("a refresh step")}
+        if n + 1 < w.cfg.rank.max_attempts:
+            w.tick(MEASURE + timedelta(minutes=10 * n + 5))
+        assert rankjob.read_tops(w.cfg, G).unfinished == {LINKS: n + 1}
+        w.on_rerank, w.rerank_errors = killed, {}
+    w.tick(MEASURE + timedelta(hours=1))
+    record = w.record()
+    assert (record.status, record.attempts) == (Status.DONE, 0)
+    assert record.ltr["official"] == HIST
+    assert record.ltr["failed"] == {LINKS: "3 processes ended during its re-ranking"}
+
+
+def _late_keyword(w, row_id, keyword):
+    """Metric adds a measured head row of `keyword`, whose URL is on no list."""
+    w.metric.rows[22] = [*w.metric.rows[22],
+                         _row(row_id, keyword, ["head"], f"https://g.com/{row_id}", False, 7)]
+    w.metric.is_ranked[row_id] = None
+    for team in ("total", "a"):
+        w.metric.coverage[f"metric_headset_{team}"][STAT_DATE["head"]]["total"] += 1
+
+
+def test_the_snapshot_is_saved_only_after_the_re_ranking(ltr_world, monkeypatch):
+    # A keyword arrives during the first re-ranking, and a row of it during the second.
+    w = ltr_world
+    monkeypatch.setitem(LTR_TOP, "delta", [])
+    late = [lambda: _late_keyword(w, 7, "delta"), lambda: _late_keyword(w, 8, "delta")]
+
+    def metric_changes():
+        assert rankjob.read_snapshot(w.cfg, G) is None
+        if late:
+            late.pop(0)()
+
+    w.on_rerank = metric_changes
+    w.tick(MEASURE)
+    assert w.record().status is Status.DONE and w.reranks == [LINKS, LINKS]
+    assert w.ranked() == LTR_RANKED and w.metric.is_ranked[8] is False
+
+
+def test_a_write_that_began_with_the_formula_keeps_it(ltr_world):
+    w = ltr_world
+    _ltr(w, "off", [])
+    w.metric.crash_after_commit = True
+    w.tick(MEASURE)
+    assert w.record().status is Status.PENDING and w.ranked() == RANKED
+    _ltr(w)
+    w.tick(MEASURE + timedelta(minutes=10))
+    assert w.record().status is Status.DONE and w.ranked() == RANKED and w.reranks == []
+
+
+def test_a_re_ranking_without_every_keyword_is_a_failure(ltr_world):
+    w = ltr_world
+    ports = w.ports
+
+    def short(clock):
+        real = ports(clock)
+
+        def rerank(bundle, index, keywords):
+            top, facts = real.rerank(bundle, index, keywords)
+            return ({"alpha": top["alpha"]} if bundle == LINKS else top), facts
+
+        return dataclasses.replace(real, rerank=rerank)
+
+    w.ports = short
+    w.tick(MEASURE)
+    assert w.record().ltr["official"] == HIST
+    assert w.record().ltr["failed"] == {LINKS: f"RankError: {LINKS} ranked 1 of 3 keywords"}
+
+
+def test_damaged_tops_stop_g_instead_of_ranking_it_again(ltr_world):
+    w = ltr_world
+    rankjob.tops_path(w.cfg, G).parent.mkdir(parents=True, exist_ok=True)
+    rankjob.tops_path(w.cfg, G).write_bytes(b"PAR1")
+    w.tick(MEASURE)
+    assert w.record().attempts == 1 and w.reranks == [] and w.metric.writes == 0
+
+
+def test_rows_that_metric_changes_during_the_re_ranking_are_read_again(ltr_world):
+    # The snapshot must hold what Metric has now: an older one would refuse G for good.
+    w = ltr_world
+
+    def metric_finishes():
+        w.metric.rows[22] = [*ROWS, _row(7, "beta", ["head"], "https://g.com/new", False, 7)]
+        w.metric.is_ranked[7] = None
+        for team in ("total", "a"):
+            w.metric.coverage[f"metric_headset_{team}"][STAT_DATE["head"]]["total"] += 1
+
+    w.on_rerank = metric_finishes
+    w.tick(MEASURE)
+    assert w.record().status is Status.DONE and w.ranked() == LTR_RANKED
+    assert w.metric.is_ranked[7] is False
+
+
+def test_a_record_from_before_ltr_loads(world):
+    old = RankRecord(G).to_json()
+    del old["ltr"]
+    assert RankRecord.from_json(old) == RankRecord(G)
+
+
+def test_dry_run_reports_both_rankings_and_saves_nothing(ltr_world):
+    w = ltr_world
+    out = dry_run(w.cfg, w.ports(Clock(MEASURE)), Clock(MEASURE))
+    assert _head(out["measured"]) == 3 and out["shadow"]["head"]["ranked_num"] == 3
+    assert out["ltr"]["compared"]["shadow"] == SHADOW
+    assert out["ltr"]["tops"][LINKS]["gamma"] == [_doc_id("https://f.com/other")]
+    assert set(out["ltr"]["tops"]) == {LINKS, rankjob.FORMULA}
+    assert w.metric.writes == 0 and not (w.cfg.work_dir / "rank").exists()
+
+
+def test_dry_run_does_not_wait_for_an_outage(ltr_world):
+    w = ltr_world
+    w.rerank_errors = {LINKS: LockBusy("a refresh step")}
+    out = dry_run(w.cfg, w.ports(Clock(MEASURE)), Clock(MEASURE))
+    assert out["would"] in ("pin", "rankbatch") and out["ltr"]["official"] == HIST
+    assert out["ltr"]["failed"] == {LINKS: "LockBusy: a refresh step"}

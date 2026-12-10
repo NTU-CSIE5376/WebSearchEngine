@@ -11,6 +11,9 @@ Data shape:
   it wrote. `work/rank/<G>.ranked.parquet` keeps each row's flags for audit.
 - `Snapshot` at `work/rank/<G>.snapshot.json`: the batch rows and G's coverage rows as
   the job first saw them measured and consistent.
+- `Tops` at `work/rank/<G>.tops.parquet`, only with `ltr.mode` shadow or on: each
+  keyword's top k by the `text_index` formula and by the learned re-ranking (`isel.ltr`),
+  and which of the two is official. Until the re-ranking ends it is a draft.
 
 G is every `guard.month_days` day: a batch day, which may or may not get a new list.
 On G-1 from `rank.pull_start` the job pulls crawlerdb's title and anchor text of the live
@@ -36,10 +39,18 @@ in one transaction that locks the rows and checks them against the snapshot firs
 A later read that differs from the snapshot refuses G. Disc/Crawl/Index stay as Metric
 measured them: the crawler injects golden URLs after G.
 
+With the re-ranking on, a step before the shadow ranks the whole batch both ways and
+saves `Tops`; the shadow and the write read it. The formula runs first and is saved as a
+draft, so a re-ranking that fails leaves the whole batch on the formula, never a mix, and
+uses up no attempt. An outage defers G until `ltr.give_up_h` after its guard window, and a
+bundle that `rank.max_attempts` processes died in is passed over. The step takes minutes,
+so the job reads its evidence again after it, and only then saves the snapshot.
+
 Shape: observe, plan, act, as in `isel.refresh`. `plan` is pure. The build is evidence,
 not a flag. Every step is safe to rerun. A crash after the metricdb commit leaves the
 record `pending`, and the next tick writes the same values again: the search orders
-ties by doc id, so the same index gives the same top k.
+ties by doc id, so the same index gives the same top k, and a saved `Tops` is read again
+whatever the config or the model files say by then.
 """
 
 from __future__ import annotations
@@ -58,6 +69,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 from isel.config import Config, RankCfg, hhmm_minutes, timeout_seconds
 from isel.io import (
@@ -77,7 +89,9 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-RANK_DIR = "rank"   # under work_dir: `lock`, `<G>.json`, `<G>.snapshot.json`, `<G>.ranked.parquet`
+# Under work_dir: `lock`, `<G>.json`, `<G>.snapshot.json`, `<G>.ranked.parquet`, `<G>.tops.parquet`
+RANK_DIR = "rank"
+FORMULA = "formula"  # the scorer of `textindex.search`; the others are ltr bundle names
 # A golden day number recurs within 62 days (see isel.schedule).
 _MAX_GAP_DAYS = 62
 _REASON_CHARS = 500
@@ -102,6 +116,10 @@ class SnapshotStale(RankError):
 
 class PinMissing(RankError):
     """G's pinned index answered 404: the tick defers, and the plan waits for it."""
+
+
+class LtrDeferred(RankError):
+    """An outage stopped the re-ranking before `ltr.give_up_h`: the tick defers."""
 
 
 # ---------------------------------------------------------------- data shape
@@ -175,6 +193,9 @@ class RankRecord:
     # The last crawlerdb text pull for G, a pre-pull or G-1's: {run, status:
     # done|failed|skipped, reason or the counts}
     pull: dict[str, Any] | None = None
+    # With final `Tops`: {official, failed: {bundle: reason}, the re-ranking's facts, and, if it
+    # worked, compared: {scorer, shadow, tags} of the scorer that is not official}
+    ltr: dict[str, Any] | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {"golden_day": self.golden_day.isoformat(), "status": self.status.value,
@@ -185,7 +206,7 @@ class RankRecord:
                 "tags": self.tags,
                 "shadow_at": self.shadow_at and self.shadow_at.isoformat(),
                 "shadow": self.shadow, "snapshot_sha256": self.snapshot_sha256,
-                "pull": self.pull}
+                "pull": self.pull, "ltr": self.ltr}
 
     @classmethod
     def from_json(cls, d: Mapping[str, Any]) -> RankRecord:
@@ -196,7 +217,7 @@ class RankRecord:
                    int(d.get("attempts", 0)), d.get("batch_id"), d.get("live_run"),
                    d.get("index"), at("measured_at"), at("written_at"), d.get("tags") or {},
                    at("shadow_at"), d.get("shadow") or {}, d.get("snapshot_sha256"),
-                   d.get("pull"))
+                   d.get("pull"), d.get("ltr"))
 
 
 # ---------------------------------------------------------------- counting
@@ -387,6 +408,8 @@ class Ports:
     pin: Callable[[str, dict[str, Any]], bool]
     # deadline -> the pull's report; see `crawlerdbtext.run_pull`
     pull: Callable[[datetime], dict[str, Any]]
+    # (ltr bundle, physical index, keywords) -> top k per keyword, facts; see `ltr.rerank`
+    rerank: Callable[[str, str, Sequence[str]], tuple[dict[str, list[str]], dict[str, Any]]]
 
 
 @dataclass(frozen=True)
@@ -402,6 +425,7 @@ class Evidence:
     snapshot: Snapshot | None = None         # saved by an earlier tick of G
     text_run: str | None = None              # the live run the crawlerdb text was pulled for
     text_complete: bool = False              # that pull asked for every doc it wanted
+    tops: Tops | None = None                 # saved by an earlier step of G
 
 
 def _midnight(day: date) -> datetime:
@@ -477,7 +501,8 @@ def observe(cfg: Config, golden_day: date, ports: Ports, *, metric: bool = True)
                 for tag in cfg.golden.tags for team in _team_names(cfg.rank)}
     listed = frozenset(ports.listed(_lookup_spellings(rows))) if rows else frozenset()
     return Evidence(batch, rows, coverage, live, builds, pin, listed,
-                    read_snapshot(cfg, golden_day), text_run, text_complete)
+                    read_snapshot(cfg, golden_day), text_run, text_complete,
+                    read_tops(cfg, golden_day))
 
 
 # `RankRecord.pull["status"]` of a pre-pull that raised; unlike "failed" it blocks no pull.
@@ -596,6 +621,11 @@ class Pin:
 
 
 @dataclass(frozen=True)
+class RankBatch:
+    pass
+
+
+@dataclass(frozen=True)
 class Shadow:
     pass
 
@@ -605,7 +635,7 @@ class MeasureWrite:
     pass
 
 
-Decision = Idle | Refuse | Pull | Build | Pin | Shadow | MeasureWrite
+Decision = Idle | Refuse | Pull | Build | Pin | RankBatch | Shadow | MeasureWrite
 
 
 def pick_golden_day(now: datetime, cfg: Config) -> date:
@@ -793,7 +823,8 @@ def plan(cfg: Config, now: datetime, record: RankRecord, ev: Evidence, *,
     midnight it pins G's index and waits for `measure_from`. From there it refuses,
     writes the shadow counts once, and waits until Metric has measured every row of
     the batch. Once Metric has measured, the rows, the coverage rows, the live list and
-    any saved snapshot must agree before it builds, pins or writes. A tick for a named
+    any saved snapshot must agree before it builds, pins or writes. With the re-ranking
+    on, it ranks the batch before the shadow (`reranks`). A tick for a named
     golden day skips the clock and the activation check, and builds if G has no index
     of the live list.
     """
@@ -857,6 +888,8 @@ def plan(cfg: Config, now: datetime, record: RankRecord, ev: Evidence, *,
     if pin.prior_run != ev.live.label:
         return Refuse(f"the live run is {ev.live.label}, but the pinned index {pin.index} "
                       f"holds the list of {pin.prior_run}")
+    if reranks(cfg, ev, pin):
+        return RankBatch()
     if record.shadow_at is None:
         return Shadow()
     if missing:
@@ -935,6 +968,140 @@ def _search_on(ports: Ports, index: str) -> Callable[[str], list[str]]:
     return search
 
 
+@dataclass(frozen=True)
+class Tops:
+    """Every keyword's top k on G's pinned index, per scorer, fixed before any write."""
+
+    index: str
+    ranked: dict[str, dict[str, list[str]]]     # scorer -> keyword -> doc ids, best first
+    # The scorer G's rank rate is written from; None in a draft, which has the formula only
+    official: str | None = None
+    # In a draft: bundle -> re-rankings that began and did not end, so their process died
+    unfinished: dict[str, int] = field(default_factory=dict)
+    facts: dict[str, Any] = field(default_factory=dict)      # `RankRecord.ltr` but `compared`
+
+    def search(self, scorer: str) -> Callable[[str], list[str]]:
+        return self.ranked[scorer].__getitem__
+
+    def fits(self, index: str, rows: Sequence[GoldenRow]) -> bool:
+        return self.index == index and {r.keyword for r in rows} <= set(self.ranked[FORMULA])
+
+
+def tops_path(cfg: Config, golden_day: date) -> Path:
+    return rank_dir(cfg) / f"{golden_day.isoformat()}.tops.parquet"
+
+
+def save_tops(cfg: Config, golden_day: date, tops: Tops) -> None:
+    """One file, so its rows and the scorer they belong to can never disagree."""
+    rows = [(scorer, kw, ids) for scorer, top in tops.ranked.items() for kw, ids in top.items()]
+    scorers, keywords, ids = zip(*rows, strict=True)
+    table = pa.table({"scorer": pa.array(scorers, pa.string()),
+                      "keyword": pa.array(keywords, pa.string()),
+                      "ids": pa.array(ids, pa.list_(pa.string()))})
+    head = {"index": tops.index, "official": tops.official, "unfinished": tops.unfinished,
+            "facts": tops.facts}
+    write_parquet_atomic(table.replace_schema_metadata({"isel": json.dumps(head)}),
+                         tops_path(cfg, golden_day))
+
+
+def read_tops(cfg: Config, golden_day: date) -> Tops | None:
+    """The saved tops, or None without a file.
+
+    A damaged file raises: it may hold the ranking that was already written.
+    """
+    path = tops_path(cfg, golden_day)
+    if not path.exists():
+        return None
+    table = pq.read_table(path)
+    ranked: dict[str, dict[str, list[str]]] = {}
+    for row in table.to_pylist():
+        ranked.setdefault(row["scorer"], {})[row["keyword"]] = row["ids"]
+    return Tops(ranked=ranked, **json.loads(table.schema.metadata[b"isel"]))
+
+
+def final_tops(ev: Evidence, pin: IndexBuild) -> Tops | None:
+    """The saved tops if they are final and rank these rows on G's index."""
+    tops = ev.tops
+    if tops is None or tops.official is None or not tops.fits(pin.index, ev.rows):
+        return None
+    return tops
+
+
+def reranks(cfg: Config, ev: Evidence, pin: IndexBuild) -> bool:
+    """G still needs its batch ranked by `make_tops`.
+
+    Final tops win over the config: after a write that was not recorded, another scorer
+    would change the numbers. So does a snapshot without them: that write began with the
+    formula. To rank a G again, delete both files before its record is final.
+    """
+    return cfg.ltr.mode != "off" and ev.snapshot is None and final_tops(ev, pin) is None
+
+
+def make_tops(cfg: Config, golden_day: date, ev: Evidence, ports: Ports, index: str,
+              clock: Clock, *, dry: bool = False) -> Tops:
+    """Ranks G's rows by the formula, then by the first `ltr.bundles` entry that works.
+
+    A bundle ranks the whole batch or none of it. An error of the formula raises, as
+    without the re-ranking. An outage during a bundle raises too, so the tick defers,
+    until `ltr.give_up_h` after G's guard window; then, like any other error, it passes to
+    the next bundle and at last to the formula alone. The draft keeps the formula's
+    ranking for the next tick, and counts the processes that died in a bundle: after
+    `rank.max_attempts` of them the bundle is passed over. A dry run saves nothing and
+    does not wait for an outage to end.
+    """
+    from isel.textindex import RETRY_STATUS
+
+    def save(tops: Tops) -> None:
+        if not dry:
+            save_tops(cfg, golden_day, tops)
+
+    keywords = sorted({row.keyword for row in ev.rows})
+    draft = ev.tops
+    if draft is None or draft.official is not None or not draft.fits(index, ev.rows):
+        search = _search_on(ports, index)
+        draft = Tops(index, {FORMULA: {kw: search(kw) for kw in keywords}})
+        save(draft)
+    failed: dict[str, str] = {}
+    give_up = measure_from(golden_day, cfg) + timedelta(hours=cfg.ltr.give_up_h)
+    official, ranked, facts = FORMULA, draft.ranked, {}
+    for bundle in cfg.ltr.bundles:
+        died = draft.unfinished.get(bundle, 0)
+        if died >= cfg.rank.max_attempts:
+            failed[bundle] = f"{died} processes ended during its re-ranking"
+            continue
+        save(replace(draft, unfinished={**draft.unfinished, bundle: died + 1}))
+        try:
+            top, facts = ports.rerank(bundle, index, keywords)
+            if set(top) != set(keywords):
+                raise RankError(f"{bundle} ranked {len(top)} of {len(keywords)} keywords")
+        except Exception as exc:
+            outage = transient(exc) or getattr(exc, "status", None) in RETRY_STATUS
+            if outage and not dry and utc(clock()) < give_up:
+                save(draft)
+                raise LtrDeferred(f"{bundle}: {_reason(exc)}") from exc
+            log.exception("%s cannot rank %s", bundle, golden_day)
+            failed[bundle] = _reason(exc)
+            facts = {}
+            continue
+        ranked = {**draft.ranked, bundle: top}
+        official = bundle if cfg.ltr.mode == "on" else FORMULA
+        break
+    tops = Tops(index, ranked, official, facts={"official": official, "failed": failed, **facts})
+    save(tops)
+    return tops
+
+
+def _compared(ltr: Mapping[str, Any] | None, tops: Tops, key: str,
+              count: Callable[[Callable[[str], list[str]]], Any]) -> dict[str, Any]:
+    """The record's `ltr`: the facts, and the counts of the scorer that is not official."""
+    out = {**(ltr or {}), **tops.facts}
+    for scorer in tops.ranked:
+        if scorer != tops.official:
+            out["compared"] = {**out.get("compared", {}), "scorer": scorer,
+                               key: count(tops.search(scorer))}
+    return out
+
+
 def _lookup_spellings(rows: Sequence[GoldenRow]) -> list[str]:
     return sorted({u for row in rows for u in lookup_urls(canonicalize(row.url))})
 
@@ -942,9 +1109,16 @@ def _lookup_spellings(rows: Sequence[GoldenRow]) -> list[str]:
 def _shadow(cfg: Config, record: RankRecord, ev: Evidence, ports: Ports,
             pin: IndexBuild, clock: Clock) -> RankRecord:
     assert ev.listed is not None, "the shadow reads the list with the rows"
-    shadow = shadow_counts(ev.rows, set(ev.listed), _search_on(ports, pin.index),
-                           batch_tags(cfg, ev), cfg.rank)
-    return replace(record, shadow_at=clock(), shadow=shadow)
+    listed, tags = set(ev.listed), batch_tags(cfg, ev)
+
+    def count(search: Callable[[str], list[str]]) -> dict[str, Any]:
+        return shadow_counts(ev.rows, listed, search, tags, cfg.rank)
+
+    tops = final_tops(ev, pin)
+    if tops is None:
+        return replace(record, shadow_at=clock(), shadow=count(_search_on(ports, pin.index)))
+    return replace(record, shadow_at=clock(), shadow=count(tops.search(tops.official)),
+                   ltr=_compared(record.ltr, tops, "shadow", count))
 
 
 def _save_snapshot(cfg: Config, snapshot: Snapshot, ev: Evidence, pin: IndexBuild,
@@ -961,7 +1135,17 @@ def _measure_write(cfg: Config, record: RankRecord, ev: Evidence, ports: Ports,
         # Saved before the searches: a change during them refuses the next tick.
         _save_snapshot(cfg, snapshot, ev, pin, clock)
     rows = snapshot.rows
-    ranking = count_ranks(rows, _search_on(ports, pin.index), batch_tags(cfg, ev), cfg.rank)
+
+    def count(search: Callable[[str], list[str]]) -> Ranking:
+        return count_ranks(rows, search, batch_tags(cfg, ev), cfg.rank)
+
+    tops = final_tops(ev, pin)
+    if tops is None:
+        ranking = count(_search_on(ports, pin.index))
+    else:
+        ranking = count(tops.search(tops.official))
+        record = replace(record, ltr=_compared(record.ltr, tops, "tags",
+                                               lambda search: tag_results(count(search), ev)))
     tags = tag_results(ranking, ev)
     measured_at = clock()
     _audit(cfg, record.golden_day, rows, ranking)
@@ -978,14 +1162,16 @@ def transient(exc: BaseException) -> bool:
 
     A dropped or unreachable database server, an OpenSearch node that did not answer,
     a manual `text-index-build` or pull that holds the build lock, a refresh step that
-    holds the work lock, crawlerdb read windows that leave a pull no lookup, and a pinned
-    index that answered 404: the plan then waits for it instead of searching another.
+    holds the work lock, crawlerdb read windows that leave a pull no lookup, an outage of
+    the re-ranking that `make_tops` still waits out, and a pinned index that answered 404:
+    the plan then waits for it instead of searching another.
     """
     from isel.crawlerdbtext import ReadWindowClosed
     from isel.pg import connection_lost
     from isel.textindex import TextIndexError
 
-    if isinstance(exc, LockBusy | PinMissing | ReadWindowClosed) or connection_lost(exc):
+    if (isinstance(exc, LockBusy | PinMissing | LtrDeferred | ReadWindowClosed)
+            or connection_lost(exc)):
         return True
     # An HTTP reply carries a status; urllib's HTTPError is an OSError too, and a
     # reply a retry repeats (400, 403, 500) must use up attempts.
@@ -1066,6 +1252,13 @@ def _step(cfg: Config, now: datetime, record: RankRecord, ports: Ports, clock: C
                                                "pinned_at": clock().isoformat()}):
                 raise RankError(f"{candidate.index} was deleted before it could be pinned")
             ev = replace(ev, pin=candidate.index)
+        elif isinstance(decision, RankBatch):
+            pin = pinned(ev)
+            assert pin is not None, "plan ranks only with a pinned index"
+            make_tops(cfg, g, ev, ports, pin.index, clock)
+            # It took minutes, and a snapshot of rows that changed since would refuse G
+            # for good.
+            ev = observe(cfg, g, ports)
         elif isinstance(decision, Shadow):
             pin = pinned(ev)
             assert pin is not None, "plan shadows only with a pinned index"
@@ -1104,8 +1297,8 @@ def tick(cfg: Config, ports: Ports, clock: Clock = utcnow,
     """One observe-plan-act round: for the golden day of `now`, or for `golden_day`.
 
     A final record and a busy lock idle without reading a database; before G the tick
-    reads no metricdb. Otherwise it builds, refuses, shadows or writes as `plan` says. A
-    `transient` error defers to the next tick; any other exception counts an attempt,
+    reads no metricdb. Otherwise it builds, refuses, ranks, shadows or writes as `plan`
+    says. A `transient` error defers to the next tick; any other exception counts an attempt,
     and at `rank.max_attempts` the record is `failed`. A scheduled tick before G-1's pull
     time only pre-pulls (`_prepull_step`): its errors are logged and never count an
     attempt, so days of pre-pull ticks cannot fail G before its build.
@@ -1163,6 +1356,7 @@ def dry_run(cfg: Config, ports: Ports, clock: Clock = utcnow,
     run's activation, count mismatches and rows that disagree with the list included,
     come back as `problems`. With rows and an index (G's pin, or the one it would pin)
     it also counts: `measured` with Metric's `is_indexed`, `shadow` with selectdb's list.
+    With the re-ranking on, `ltr` holds its record entry and every keyword's top k.
     """
     now = clock()
     g = pick_golden_day(now, cfg) if golden_day is None else golden_day
@@ -1201,9 +1395,21 @@ def dry_run(cfg: Config, ports: Ports, clock: Clock = utcnow,
                           "work_from": work_from(nxt.golden_day, cfg.rank).isoformat(),
                           "due": prepull_due(cfg, now, nxt, pre), "pull": nxt.pull}
     if ev.rows and pin is not None:
-        search, tags = _search_on(ports, pin.index), batch_tags(cfg, ev)
-        out["measured"] = tag_results(count_ranks(ev.rows, search, tags, cfg.rank), ev)
-        out["shadow"] = shadow_counts(ev.rows, set(ev.listed or ()), search, tags, cfg.rank)
+        tags, listed = batch_tags(cfg, ev), set(ev.listed or ())
+
+        def measured(search: Callable[[str], list[str]]) -> dict[str, Any]:
+            return tag_results(count_ranks(ev.rows, search, tags, cfg.rank), ev)
+
+        def shadow(search: Callable[[str], list[str]]) -> dict[str, Any]:
+            return shadow_counts(ev.rows, listed, search, tags, cfg.rank)
+
+        tops = (make_tops(cfg, g, ev, ports, pin.index, clock, dry=True)
+                if reranks(cfg, ev, pin) else final_tops(ev, pin))
+        search = _search_on(ports, pin.index) if tops is None else tops.search(tops.official)
+        out["measured"], out["shadow"] = measured(search), shadow(search)
+        if tops is not None:
+            ltr = _compared(None, tops, "tags", measured)
+            out["ltr"] = {**_compared(ltr, tops, "shadow", shadow), "tops": tops.ranked}
     return out
 
 
@@ -1352,6 +1558,13 @@ def real_ports(cfg: Config) -> Iterator[Ports]:
     from isel import textindex
     from isel.crawlerdbtext import run_pull
 
+    def rerank(bundle: str, index: str,
+               keywords: Sequence[str]) -> tuple[dict[str, list[str]], dict[str, Any]]:
+        # Imported at its use: a tick opens the ports outside its error handling.
+        from isel import ltr
+
+        return ltr.rerank(cfg, client, bundle, index, keywords)
+
     t = cfg.text_index
     client = textindex.OpenSearch(t.url, t.timeout_s, t.retries, t.backoff_s)
     metric = PgMetricDb(cfg)
@@ -1362,6 +1575,7 @@ def real_ports(cfg: Config) -> Iterator[Ports]:
                     search=lambda index, kw: textindex.search(client, t, kw, index)[0],
                     listed=lambda urls: read_listed(cfg, urls),
                     pin=lambda index, holder: textindex.pin(cfg, client, index, holder),
-                    pull=lambda until: run_pull(cfg, Path(cfg.recrawl.text_root), until))
+                    pull=lambda until: run_pull(cfg, Path(cfg.recrawl.text_root), until),
+                    rerank=rerank)
     finally:
         metric.close()
