@@ -136,6 +136,8 @@ def _canonical_pairs(cfg: Config, con: duckdb.DuckDBPyConnection, rows_sql: str)
 def _build(cfg: Config, con: duckdb.DuckDBPyConnection, rows_sql: str, run_id: str) -> int:
     """Fills the temp table `manifest_rows` and checks it; returns its row count."""
     con.register("canon_pairs", _canonical_pairs(cfg, con, rows_sql))
+    # ORDER BY rank: before DuckDB 2.0, a row_number() OVER (ORDER BY) written straight to a
+    # table can hang forever (duckdb#26720). The sort between the two prevents it.
     try:
         con.execute(f"""
 CREATE OR REPLACE TEMP TABLE manifest_rows AS
@@ -153,7 +155,8 @@ SELECT md5_number_lower(canonical_url) AS doc_id, url, canonical_url,
        reason::VARCHAR[] AS reason, NULL::VARCHAR AS content_hash, NULL::UBIGINT AS simhash,
        NULL::VARCHAR AS lang, NULL::INTEGER AS text_len, {sql_str(run_id)} AS run_id,
        {int(cfg.manifest.schema_version)}::INTEGER AS schema_version
-FROM r""")
+FROM r
+ORDER BY rank""")
     finally:
         con.unregister("canon_pairs")
     names = [row[0] for row in con.execute("DESCRIBE manifest_rows").fetchall()]
