@@ -36,6 +36,15 @@ def canonicalize(url: str) -> str:
         return url
 
 
+def respelled(urls: list[str]) -> list[tuple[str, str]]:
+    """(url, canonical_url) for the URLs that `canonicalize` changes.
+
+    `isel.manifest` runs it in spawn workers, and each one imports this module: it must
+    not load DuckDB, which starts a thread per CPU on import.
+    """
+    return [(u, c) for u in urls if (c := canonicalize(u)) != u]
+
+
 def strip_srsltid(url: str) -> str:
     """Returns `url` without Google's `srsltid` tracking parameter.
 

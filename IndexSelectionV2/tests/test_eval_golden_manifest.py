@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import multiprocessing
 import os
-from concurrent.futures import ProcessPoolExecutor
+import subprocess
+import sys
+from concurrent.futures import Future, ProcessPoolExecutor
 from datetime import UTC, datetime
 
 import duckdb
@@ -207,3 +209,35 @@ def test_canonicalize_workers_start_with_one_blas_thread(monkeypatch):
     with _worker_env(), ProcessPoolExecutor(1, mp_context=spawn) as pool:
         assert pool.submit(os.getenv, "OPENBLAS_NUM_THREADS").result() == "1"
     assert "OPENBLAS_NUM_THREADS" not in os.environ
+
+
+def test_canonicalize_workers_do_not_import_duckdb(tmp_path, base_cfg, monkeypatch):
+    # A spawn worker re-imports the console script (isel.cli) and the module of the function
+    # it gets. DuckDB 1.4-1.5 starts one thread per CPU on import: 16 workers of 33 threads
+    # broke the 512-pid limit, and the Dec 8 list was never published.
+    submitted = []
+
+    class InlinePool:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def submit(self, fn, *args):
+            submitted.append(fn)
+            done = Future()
+            done.set_result(fn(*args))
+            return done
+
+    monkeypatch.setattr("isel.manifest.ProcessPoolExecutor", InlinePool)
+    cfg = replace(base_cfg, "manifest", canonical_workers=2)
+    _write(cfg, ["https://a.example/p"], [0], tmp_path, "r1")
+    (module,) = {fn.__module__ for fn in submitted}
+    code = f"import sys, isel.cli, {module}; print('duckdb' in sys.modules)"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         check=True)
+    assert out.stdout.strip() == "False", f"{module} loads DuckDB in every worker"

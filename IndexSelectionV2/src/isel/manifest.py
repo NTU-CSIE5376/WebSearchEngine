@@ -16,7 +16,8 @@ owns its domain.
 
 Rows go through DuckDB so a 128M-row run never sits in Python lists. Only
 `canonicalize` runs in Python, in a process pool, and only the spellings it
-changes come back.
+changes come back. The workers' function lives in `isel.urlnorm`, because this module
+loads DuckDB.
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ import pyarrow.parquet as pq
 
 from isel.config import Config
 from isel.io import atomic_write_json, copy_atomic, read_json, sql_str
-from isel.urlnorm import HOST_RE, canonicalize
+from isel.urlnorm import HOST_RE, respelled
 
 MANIFEST_SCHEMA = pa.schema([
     ("doc_id", pa.uint64()),
@@ -88,11 +89,6 @@ def latest_run(selection_dir: Path) -> Path | None:
     return runs[-1] if runs else None
 
 
-def _respelled(urls: list[str]) -> list[tuple[str, str]]:
-    """(url, canonical_url) for the URLs that `canonicalize` changes."""
-    return [(u, c) for u in urls if (c := canonicalize(u)) != u]
-
-
 @contextmanager
 def _worker_env() -> Iterator[None]:
     """Starts worker processes with one OpenBLAS thread; restores the parent's env after.
@@ -120,7 +116,7 @@ def _canonical_pairs(cfg: Config, con: duckdb.DuckDBPyConnection, rows_sql: str)
     pairs: list[tuple[str, str]] = []
     if m.canonical_workers == 1:
         for urls in batches:
-            pairs += _respelled(urls)
+            pairs += respelled(urls)
     else:
         # spawn: the parent holds DuckDB threads, which fork would copy mid-flight.
         context = multiprocessing.get_context("spawn")
@@ -128,7 +124,7 @@ def _canonical_pairs(cfg: Config, con: duckdb.DuckDBPyConnection, rows_sql: str)
                                                 mp_context=context) as pool:
             pending: deque[Future] = deque()
             for urls in batches:
-                pending.append(pool.submit(_respelled, urls))
+                pending.append(pool.submit(respelled, urls))
                 if len(pending) >= 2 * m.canonical_workers:
                     pairs += pending.popleft().result()
             while pending:

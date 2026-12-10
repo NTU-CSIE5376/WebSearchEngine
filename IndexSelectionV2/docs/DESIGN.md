@@ -347,6 +347,7 @@ distinct canonical golden URLs.
 | `read_only: true`, `tmpfs: /tmp` | only `/work` is writable |
 | secrets as `<NAME>_FILE` | DSNs never appear in `docker inspect`, env or logs |
 | `mem_limit` 128g, `cpus` 32 | DuckDB 96 GB and LightGBM 32 threads fit below the limit |
+| `pids_limit` 512 | counts threads, not only processes. A function sent to a process pool must live in a module that does not load DuckDB: a spawn worker imports that module, and DuckDB 1.4–1.5 starts one thread per CPU on import. It broke the recrawl archive on 2026-11-02 (`docs/RECRAWL.md` §10), and on 2026-12-06 `select-full`'s 16 workers (33 threads each) failed the cycle of Dec 8. Tests check the imports of both pools |
 | `cpu_shares: 256`, `oom_score_adj: 1000` | the crawler wins any contention; we are killed first |
 | `network_mode: bridge` | jobs only connect out to Host1 |
 
