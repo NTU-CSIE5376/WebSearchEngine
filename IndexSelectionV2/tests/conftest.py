@@ -37,6 +37,14 @@ def base_cfg() -> Config:
     return load_config([BASE])
 
 
+@pytest.fixture
+def alerts(monkeypatch) -> list[str]:
+    """The alert texts the services send; a test's webhook is never called."""
+    sent: list[str] = []
+    monkeypatch.setattr("isel.notify.send", lambda cfg, text: sent.append(text) or True)
+    return sent
+
+
 class FakeConn:
     """Records statements; returns canned rows keyed by a substring of the SQL."""
 

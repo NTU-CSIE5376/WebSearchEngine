@@ -406,6 +406,13 @@ def cmd_rank(cfg: Config, args: argparse.Namespace) -> Any:
     return once()
 
 
+def cmd_notify_test(cfg: Config, args: argparse.Namespace) -> Any:
+    from isel.notify import send
+
+    if not send(cfg, "isel: test message, the alert webhook works"):
+        raise SystemExit("the test message was not sent; the log line above says why")
+
+
 def cmd_check_config(cfg: Config, args: argparse.Namespace) -> Any:
     out: dict[str, Any] = {"config_sha256": cfg.sha256()}
     from isel.features import resolve_set
@@ -420,6 +427,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="TOML config; repeat to layer overlays")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("check-config")
+    sub.add_parser("notify-test", help="send one test message to the alert webhook")
     sub.add_parser("pull-golden")
     sub.add_parser("pull-dims")
     p = sub.add_parser("pull-full", help="export every crawled row in ctid block ranges")
@@ -531,6 +539,7 @@ class Command:
 
 COMMANDS: dict[str, Command] = {
     "check-config": Command(cmd_check_config, work=False),
+    "notify-test": Command(cmd_notify_test, work=False),
     "pull-golden": Command(cmd_pull_golden, work=True),
     "pull-dims": Command(cmd_pull_dims, work=True),
     "pull-full": Command(cmd_pull_full, work=True),

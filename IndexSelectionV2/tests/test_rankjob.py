@@ -417,13 +417,13 @@ def test_golden_rows_with_credential_words_are_ranked_and_written(world):
     assert keyword in snapshot and url in snapshot
 
 
-def test_a_done_record_idles(world):
+def test_a_done_record_idles(world, alerts):
     world.tick(BUILD)
     world.tick(MEASURE)
     writes = world.metric.writes
     out = world.tick(MEASURE + timedelta(hours=1))
     assert out["decision"] == "idle"
-    assert world.metric.writes == writes
+    assert world.metric.writes == writes and alerts == []
 
 
 def _no_batch(w):
@@ -476,7 +476,7 @@ def _no_index(w):
     (_no_live, "selectdb has no live run"),
     (_no_index, "no index of run-1114 was built before 2026-11-16"),
 ])
-def test_refusals_write_nothing_and_stay_refused(world, break_it, reason):
+def test_refusals_write_nothing_and_stay_refused(world, alerts, break_it, reason):
     if break_it is not _no_index:
         world.put_index(BUILD + timedelta(minutes=5), LIVE.label)
     break_it(world)
@@ -487,6 +487,7 @@ def test_refusals_write_nothing_and_stay_refused(world, break_it, reason):
     assert world.metric.writes == 0 and world.builds == [] and world.pins() == {}
     assert not (world.cfg.work_dir / "rank" / "2026-11-16.ranked.parquet").exists()
     assert world.tick(MEASURE + timedelta(hours=1))["decision"] == "idle"
+    assert len(alerts) == 1 and "isel rank: golden day 2026-11-16 ended refused" in alerts[0]
 
 
 def _built(world):
@@ -558,7 +559,7 @@ def test_rerun_after_a_crash_past_commit_converges(world):
     assert world.metric.writes == 2
 
 
-def test_attempts_end_in_failed(world):
+def test_attempts_end_in_failed(world, alerts):
     def down(*args):
         raise ConnectionError("metricdb down")
 
@@ -571,6 +572,8 @@ def test_attempts_end_in_failed(world):
     assert record.attempts == world.cfg.rank.max_attempts
     assert "metricdb down" in record.reason
     assert world.tick(MEASURE + timedelta(hours=2))["decision"] == "idle"
+    assert len(alerts) == 1 and "isel rank: golden day 2026-11-16 ended failed" in alerts[0]
+    assert "metricdb down" not in alerts[0]
 
 
 def test_a_failure_that_names_a_dsn_records_only_the_exception_class(world):

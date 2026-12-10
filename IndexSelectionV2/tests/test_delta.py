@@ -300,7 +300,7 @@ def loop_cfg(dec_cfg, tmp_path):
     return replace(dec_cfg, "run", work_dir=str(tmp_path))
 
 
-def test_loop_publishes_once_on_g_minus_1(loop_cfg, monkeypatch):
+def test_loop_publishes_once_on_g_minus_1(loop_cfg, monkeypatch, alerts):
     lane = Lane(monkeypatch)
     ticks = [delta.tick(loop_cfg, lambda at=at: at, run=lane)
              for at in (_at(13, 23), _at(14, 9), _at(14, 9, 10), _at(14, 9, 20), _at(14, 14, 31))]
@@ -311,6 +311,7 @@ def test_loop_publishes_once_on_g_minus_1(loop_cfg, monkeypatch):
     record = delta.read_state(loop_cfg, _at(15, 0).date())
     assert (record["status"], record["run_id"], record["live_run"]) == ("done", "d1", "r7")
     assert delta.status(loop_cfg) == [record]
+    assert alerts == []
 
 
 def test_loop_in_dry_run_mode_writes_no_database(loop_cfg, monkeypatch):
@@ -337,22 +338,25 @@ def test_loop_defers_an_outage_and_resumes_at_the_next_tick(loop_cfg, monkeypatc
     assert delta.tick(loop_cfg, lambda: _at(14, 12, 5), run=lane)["decision"] == "published"
 
 
-def test_loop_records_a_refusal_and_does_not_try_again(loop_cfg, monkeypatch):
+def test_loop_records_a_refusal_and_does_not_try_again(loop_cfg, monkeypatch, alerts):
     lane = Lane(monkeypatch, fail=[delta.DeltaRefused("4 pages more than delta.max_admit")])
     assert delta.tick(loop_cfg, lambda: _at(14, 10), run=lane)["status"] == "refused"
     assert delta.tick(loop_cfg, lambda: _at(14, 10, 5), run=lane)["decision"] == "idle"
     assert len(lane.calls) == 1
+    assert alerts == ["isel delta: golden day 2026-12-15 ended refused (live: r7)"]
 
 
-def test_loop_fails_after_max_attempts(loop_cfg, monkeypatch):
+def test_loop_fails_after_max_attempts(loop_cfg, monkeypatch, alerts):
     lane = Lane(monkeypatch, fail=[RuntimeError("boom"), RuntimeError("boom")])
     assert delta.tick(loop_cfg, lambda: _at(14, 10), run=lane)["status"] == "pending"
+    assert alerts == []
     assert delta.tick(loop_cfg, lambda: _at(14, 10, 5), run=lane)["status"] == "failed"
     assert delta.tick(loop_cfg, lambda: _at(14, 10, 10), run=lane)["decision"] == "idle"
     assert len(lane.calls) == 2
+    assert alerts == ["isel delta: golden day 2026-12-15 ended failed (live: r7)"]
 
 
-def test_loop_fails_a_record_still_pending_at_publish_by(loop_cfg, monkeypatch):
+def test_loop_fails_a_record_still_pending_at_publish_by(loop_cfg, monkeypatch, alerts):
     from isel.io import LockBusy
 
     lane = Lane(monkeypatch, fail=[LockBusy("busy")])
@@ -360,6 +364,7 @@ def test_loop_fails_a_record_still_pending_at_publish_by(loop_cfg, monkeypatch):
     late = delta.tick(loop_cfg, lambda: _at(14, 14, 30), run=lane)
     assert late["decision"] == "failed" and "not done by delta.publish_by" in late["why"]
     assert len(lane.calls) == 1
+    assert alerts == ["isel delta: golden day 2026-12-15 ended failed (live: r7)"]
 
 
 def test_loop_takes_a_live_delta_run_as_done(loop_cfg, monkeypatch):

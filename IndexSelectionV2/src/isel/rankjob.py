@@ -68,6 +68,7 @@ from isel.io import (
     read_json,
     write_parquet_atomic,
 )
+from isel.notify import alert
 from isel.schedule import golden_days, utc
 from isel.urlnorm import canonicalize, lookup_urls, md5_number_lower
 
@@ -1141,6 +1142,8 @@ def tick(cfg: Config, ports: Ports, clock: Clock = utcnow,
                         record = replace(record, attempts=attempts, reason=_reason(exc),
                                          status=Status.FAILED if failed else Status.PENDING)
                 _save(cfg, record)
+                if record.status in (Status.REFUSED, Status.FAILED):
+                    alert(cfg, "rank", g, record.status, index=record.index)
     except LockBusy:
         return {"golden_day": g.isoformat(), "decision": "idle",
                 "why": "another rank tick holds the lock"}
