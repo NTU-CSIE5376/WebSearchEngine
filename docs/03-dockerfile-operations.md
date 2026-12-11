@@ -38,6 +38,7 @@ Project layout in container:
 
 - Monthly on day 1 and 16 at 18:00:
   - `measure.py --create --strategy head --keywordNums 1000 --test --measure crawler_all`
+  - then `measure.py --test --strategy random --measure crawler_all`, which spends no search. Head reinserts the rows of the keywords it shares with Random (batch 20: 52 keywords), so Random's 12:00 coverage row no longer counts its rows (indexed 1,849 in the row, 1,852 in the rows). Measuring Random again rewrites that row (`stat_date` = G) from the rows as they are and keeps its rank fields, and IndexSelection's rank job ranks G after it.
 
 A `--create` run first checks the key and quota for free (`account.json`). A bad key or a trending fetch that fails for any geo makes the job exit non-zero and writes no batch. See [01-measure-py.md](./01-measure-py.md) 3.2.
 

@@ -9,10 +9,12 @@ jobs=$(grep -v '^[[:space:]]*#' "$file" | grep -v '^[[:space:]]*$')
 creates=$(printf '%s\n' "$jobs" | grep -c -- '--create' || true)
 runners=$(printf '%s\n' "$jobs" | grep -c 'run_golden.py' || true)
 measures=$(printf '%s\n' "$jobs" | grep -c 'measure_golden.py' || true)
-echo "$name: $creates measure.py --create jobs, $runners course runner jobs, $measures course measure jobs"
+remeasures=$(printf '%s\n' "$jobs" | grep -c -- '--strategy head .*&& .*measure.py --test .*--strategy random --measure crawler_all' || true)
+echo "$name: $creates measure.py --create jobs, $runners course runner jobs, $measures course measure jobs, $remeasures random re-measures after head"
 case $name in
   crontab)
-    [ "$creates" -eq 2 ] && [ "$runners" -eq 0 ] && [ "$measures" -eq 0 ] || { echo "FAIL: expected 2 default golden jobs"; exit 1; } ;;
+    [ "$creates" -eq 2 ] && [ "$runners" -eq 0 ] && [ "$measures" -eq 0 ] && [ "$remeasures" -eq 1 ] ||
+      { echo "FAIL: expected 2 default golden jobs, the head job measuring random again"; exit 1; } ;;
   crontab.course-*)
     [ "$creates" -eq 0 ] && [ "$runners" -eq 1 ] && [ "$measures" -eq 1 ] ||
       { echo "FAIL: expected only the course runner and its measure job"; exit 1; }
