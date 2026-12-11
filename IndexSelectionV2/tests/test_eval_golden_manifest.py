@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import multiprocessing
 import os
-from concurrent.futures import ProcessPoolExecutor
+import re
+import subprocess
+import sys
+from concurrent.futures import Future, ProcessPoolExecutor
 from datetime import UTC, datetime
 
 import duckdb
@@ -24,6 +27,7 @@ from isel.evaluate import (
 )
 from isel.golden import golden_table, read_golden, summarize
 from isel.manifest import ManifestError, _worker_env, to_pg_bigint, validate_run, write_run
+from isel.recrawl import _stage_docs
 from isel.urlnorm import md5_number_lower
 
 
@@ -207,3 +211,63 @@ def test_canonicalize_workers_start_with_one_blas_thread(monkeypatch):
     with _worker_env(), ProcessPoolExecutor(1, mp_context=spawn) as pool:
         assert pool.submit(os.getenv, "OPENBLAS_NUM_THREADS").result() == "1"
     assert "OPENBLAS_NUM_THREADS" not in os.environ
+
+
+def test_canonicalize_workers_do_not_import_duckdb(tmp_path, base_cfg, monkeypatch):
+    # A spawn worker re-imports the console script (isel.cli) and the module of the function
+    # it gets. DuckDB 1.4-1.5 starts one thread per CPU on import: 16 workers of 33 threads
+    # broke the 512-pid limit, and the Dec 8 list was never published.
+    submitted = []
+
+    class InlinePool:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def submit(self, fn, *args):
+            submitted.append(fn)
+            done = Future()
+            done.set_result(fn(*args))
+            return done
+
+    monkeypatch.setattr("isel.manifest.ProcessPoolExecutor", InlinePool)
+    cfg = replace(base_cfg, "manifest", canonical_workers=2)
+    _write(cfg, ["https://a.example/p"], [0], tmp_path, "r1")
+    (module,) = {fn.__module__ for fn in submitted}
+    code = f"import sys, isel.cli, {module}; print('duckdb' in sys.modules)"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         check=True)
+    assert out.stdout.strip() == "False", f"{module} loads DuckDB in every worker"
+
+
+def test_ranked_tables_are_sorted_between_the_window_and_the_write(tmp_path, base_cfg):
+    # Before DuckDB 2.0 a window that feeds an order-preserving table write can hang forever
+    # (duckdb#26720). It took a 64M-row list to fill the write's memory, so check the plan.
+    plans = {}
+
+    class PlanSpy:
+        def __init__(self, con):
+            self.con = con
+
+        def __getattr__(self, name):
+            return getattr(self.con, name)
+
+        def execute(self, sql, *args):
+            if table := re.search(r"TEMP TABLE (manifest_rows|sync_rows) AS", sql):
+                plans[table[1]] = self.con.execute("EXPLAIN " + sql).fetchall()[0][1]
+            return self.con.execute(sql, *args)
+
+    con = PlanSpy(duckdb.connect(config={"threads": 4}))
+    rows = ("SELECT 'https://a.example/' || i AS url, 1::SMALLINT AS crawl_shard, "
+            "7::BIGINT AS domain_id, i::DOUBLE AS score, NULL::VARCHAR[] AS reason "
+            "FROM range(10) t(i)")
+    write_run(base_cfg, con, rows, tmp_path, "r1")
+    _stage_docs(con, tmp_path / "run=r1")
+    assert set(plans) == {"manifest_rows", "sync_rows"}
+    for table, plan in plans.items():       # the top of a plan is its last operator
+        assert re.search(r"\b(ORDER_BY|WINDOW)\b", plan)[0] == "ORDER_BY", (table, plan)

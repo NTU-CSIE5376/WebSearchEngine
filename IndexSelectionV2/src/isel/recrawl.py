@@ -236,6 +236,7 @@ def _live_run(conn: psycopg.Connection) -> tuple[int, str]:
 
 def _stage_docs(con: Any, run_dir: Path) -> int:
     """One row per doc_id, at its best rank."""
+    # ORDER BY i: see manifest._build, DuckDB can hang without it.
     con.execute(f"""
 CREATE OR REPLACE TEMP TABLE sync_rows AS
 WITH best AS (
@@ -248,7 +249,8 @@ SELECT row_number() OVER (ORDER BY rank) AS i,
             ELSE doc_id::BIGINT END AS doc_id,
        canonical_url AS url, (md5_number_lower(host) & {_INT63})::BIGINT AS host_id,
        host, rank
-FROM best""")
+FROM best
+ORDER BY i""")
     (docs,) = con.execute("SELECT count(*) FROM sync_rows").fetchone()
     return int(docs)
 
