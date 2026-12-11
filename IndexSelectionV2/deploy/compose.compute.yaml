@@ -93,8 +93,10 @@ services:
     command: ["refresh", "--loop"]
     restart: unless-stopped             # the calendar and the outcomes live on disk
     environment:
+      ISEL_ALERT_WEBHOOK_FILE: /run/secrets/alert_webhook
       OPENBLAS_NUM_THREADS: "1"         # the parent loads numpy through pyarrow and idles
                                         # for days; OpenBLAS would start 64 threads
+    secrets: [alert_webhook]
 
   # The delta lane (docs/DESIGN.md §12): on G-1 from delta.scan_start it scans the pages
   # fetched since the live snapshot, scores them with the live model and, as delta.mode
@@ -108,7 +110,9 @@ services:
     command: ["delta", "--loop"]
     restart: unless-stopped             # a rerun the same day resumes the scan
     environment:
+      ISEL_ALERT_WEBHOOK_FILE: /run/secrets/alert_webhook
       OPENBLAS_NUM_THREADS: "1"
+    secrets: [alert_webhook]
 
   # Full-text index (docs/TEXT_INDEX.md). Like the crawler API, OpenSearch listens on
   # 127.0.0.1 only and has no security plugin: any Host2 user can reach it, and a lost
@@ -177,9 +181,10 @@ services:
     command: ["rank", "--loop"]
     restart: unless-stopped             # the state lives in /work/rank/<G>.json
     environment:
+      ISEL_ALERT_WEBHOOK_FILE: /run/secrets/alert_webhook
       ISEL_METRICDB_RANK_DSN_FILE: /run/secrets/metricdb_rank_dsn
       OPENBLAS_NUM_THREADS: "1"         # the loop loads numpy through pyarrow and idles
-    secrets: [metricdb_rank_dsn]
+    secrets: [metricdb_rank_dsn, alert_webhook]
 
 secrets:
   crawlerdb_yb_dsn:
@@ -194,3 +199,7 @@ secrets:
     file: ${ISEL_SECRETS:?set it in the env file (DESIGN §12.5)}/selectdb_reader_password
   metricdb_rank_dsn:
     file: ${ISEL_SECRETS:?set it in the env file (DESIGN §12.5)}/metricdb_rank_dsn
+  # A Discord webhook URL (DESIGN §11, Alerts). Unset, the services read an empty file and
+  # send nothing; they start either way.
+  alert_webhook:
+    file: ${ISEL_ALERT_WEBHOOK_FILE:-/dev/null}

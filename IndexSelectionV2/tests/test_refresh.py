@@ -574,6 +574,41 @@ def test_tick_writes_the_terminal_outcome_once(cfg, db):
     assert out.audit.live_label == "r0"
 
 
+def test_a_step_out_of_attempts_alerts_once_after_the_outcome_is_saved(cfg, db, monkeypatch):
+    # Dec 8: selection failed three times and nobody knew for 22 hours before swap_by.
+    saved = []
+    monkeypatch.setattr("isel.notify.send", lambda cfg, text: saved.append(
+        (text, read_outcome(cfg, G).status)))
+    for _ in range(cfg.refresh.max_attempts + 3):
+        tick(cfg, lambda: _at(11, 29, 3), lambda job, step, deadline: execute(_boom, job))
+    assert saved == [("isel refresh: golden day 2026-12-01 ended failed "
+                      "(step: golden, error: RuntimeError, live: r0)", Status.FAILED)]
+
+
+def test_a_late_cycle_and_an_ended_window_alert(cfg, db, alerts):
+    write_outcome(cfg, Outcome(date(2026, 11, 16), failures={S.SYNC: 1}))
+    tick(cfg, lambda: _at(12, 1, 11), _never)
+    assert alerts == ["isel refresh: golden day 2026-11-16 ended failed "
+                      "(step: none, error: window_ended, live: none)",
+                      "isel refresh: golden day 2026-12-01 ended skipped_late "
+                      "(step: golden, error: none, live: r0)"]
+
+
+@pytest.mark.parametrize("status, sent", [
+    (Status.DONE, 0), (Status.FAILED, 1), (Status.SKIPPED_LATE, 1), (Status.WITHDRAWN, 1)])
+def test_only_a_done_cycle_is_silent(cfg, db, alerts, monkeypatch, status, sent):
+    monkeypatch.setattr(refresh, "plan", lambda *a: Finish(status))
+    tick(cfg, lambda: _at(11, 29, 3), _never)
+    assert read_outcome(cfg, G).status is status and len(alerts) == sent
+
+
+def test_a_dead_webhook_leaves_the_outcome_and_the_tick_alone(cfg, db, monkeypatch):
+    monkeypatch.setenv("ISEL_ALERT_WEBHOOK", "http://127.0.0.1:1/hook")
+    result = tick(cfg, lambda: _at(12, 1, 11), _never)
+    assert result.decision == Finish(Status.SKIPPED_LATE, S.GOLDEN)
+    assert read_outcome(cfg, G).status is Status.SKIPPED_LATE
+
+
 def test_run_loop_ticks_again_only_after_a_completed_step(cfg, monkeypatch, capsys):
     results = iter([
         refresh.TickResult(G, Run(S.GOLDEN, _at(12, 1, 11)), Completed(None)),
@@ -697,7 +732,7 @@ def test_every_command_decides_whether_it_needs_the_work_lock():
     subcommands = next(a for a in build_parser()._actions if a.dest == "command").choices
     assert set(subcommands) == set(COMMANDS)
     assert {name for name, c in COMMANDS.items() if not c.work} == {
-        "check-config", "report", "verify-live", "recrawl-plan", "recrawl-archive",
+        "check-config", "notify-test", "report", "verify-live", "recrawl-plan", "recrawl-archive",
         "text-index-build", "text-index-crawlerdb-text", "text-index-eval",
         "validate-manifest", "refresh", "rank", "delta"}
 

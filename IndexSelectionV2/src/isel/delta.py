@@ -55,6 +55,7 @@ from isel.io import (
     utc_id,
     write_parquet_atomic,
 )
+from isel.notify import alert
 from isel.schedule import cycle_at, golden_days, swap_allowed, utc
 
 log = logging.getLogger(__name__)
@@ -478,11 +479,14 @@ def tick(cfg: Config, clock: Callable[[], datetime] = lambda: datetime.now(UTC),
                               reason=f"not done by delta.publish_by {end.isoformat()}: "
                                      f"{record.get('reason')}")
                 atomic_write_json(state_path(cfg, g), record)
+                alert(cfg, "delta", g, FAILED, live=record.get("live_run"))
                 return {**out, "decision": "failed", "why": record["reason"]}
             record.setdefault("started_at", now.isoformat())
             record["mode"] = d.mode
             decision = _run(cfg, record, clock, run)
             atomic_write_json(state_path(cfg, g), record)
+            if record["status"] in (REFUSED, FAILED):
+                alert(cfg, "delta", g, record["status"], live=record.get("live_run"))
     except LockBusy:
         return {**out, "decision": "idle", "why": "another delta tick holds the lock"}
     return {**out, "decision": decision, "status": record["status"],

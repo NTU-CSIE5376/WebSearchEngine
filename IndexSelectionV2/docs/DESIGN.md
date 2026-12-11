@@ -352,7 +352,7 @@ distinct canonical golden URLs.
 | `network_mode: bridge` | jobs only connect out to Host1 |
 
 The env file `~/isel/compose.env` (not in the repo) sets `ISEL_PROJECT`, `ISEL_IMAGE`,
-`ISEL_WORK_DIR` and `ISEL_SECRETS`.
+`ISEL_WORK_DIR` and `ISEL_SECRETS`, and optionally `ISEL_ALERT_WEBHOOK_FILE` (§11, Alerts).
 
 ## 11. Runbook
 
@@ -505,6 +505,45 @@ or rename its outcome file `work_dir/refresh/outcomes/<G>.json` before `swap_by`
 next tick plans from the evidence: the export, sample, model, scores and selection run
 on disk are kept. Refresh reads only `<YYYY-MM-DD>.json` names there, so a renamed copy
 such as `<G>.failed.json` stays as a record.
+
+**Alerts (`notify.py`).** A final record never acts again, so someone has to see it while
+there is time. The service sends one Discord message, after it saved the record, when:
+
+| Service | Final state that sends a message |
+|---|---|
+| refresh | `failed`, `skipped_late`, `withdrawn` |
+| delta | `refused`, `failed` |
+| rank | `refused`, `failed` |
+
+A message names the service, the golden day, the state and, for refresh, the step and the
+exception class. It never holds an exception's text, which can hold a DSN: read that in the
+service's log. A webhook that fails is logged (`alert not sent`) and changes nothing else.
+It is not sent again.
+
+Delta is the second alarm for a list that did not go live. It runs in its own container,
+and at `delta.scan_start` on G-1 it refuses a live list from another cycle. That includes a
+refresh that is still building: check `refresh --status` before you act. It sends nothing
+while `delta.mode` is `off`.
+
+To turn alerts on, write the webhook URL to a file that only the isel user can read, set
+`ISEL_ALERT_WEBHOOK_FILE` to its path in `~/isel/compose.env`, and run `up -d
+--force-recreate` for each service between its steps. A plain `up -d` keeps the old
+container when only a secret's path changed. Then check both ends:
+
+```bash
+$D exec refresh isel --config /app/config/isel.toml notify-test     # the running container
+$D exec delta isel --config /app/config/isel.toml notify-test
+$D exec rank isel --config /app/config/isel.toml notify-test
+```
+
+Without the variable the services start and send nothing.
+
+After a message from refresh:
+
+1. Read the cause: `$D logs refresh`, and `$D run --rm refresh refresh --status`.
+2. Fix it, then retry the cycle (above) before `swap_by`. An unfixed cause uses up
+   `refresh.max_attempts` again.
+3. After `swap_by` the old list is the one measured on G.
 
 **The work lock.** A refresh tick holds `work_dir/refresh/lock` exclusively while it
 observes and runs a step. Every command that reads or writes what refresh rebuilds, or

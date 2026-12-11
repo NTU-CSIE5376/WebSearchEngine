@@ -237,6 +237,12 @@ class DeltaCfg:
 
 
 @dataclass(frozen=True)
+class NotifyCfg:
+    webhook_env: str
+    timeout_s: float
+
+
+@dataclass(frozen=True)
 class RecrawlCfg:
     api_url: str
     api_timeout_s: float
@@ -337,6 +343,7 @@ class Config:
     refresh: RefreshCfg
     rank: RankCfg
     delta: DeltaCfg
+    notify: NotifyCfg
     recrawl: RecrawlCfg
     text_index: TextIndexCfg
 
@@ -555,6 +562,7 @@ def _validate(cfg: Config) -> None:
     _validate_refresh(cfg, need)
     _validate_rank(cfg, need)
     _validate_delta(cfg, need)
+    need(cfg.notify.timeout_s > 0, "notify.timeout_s must be > 0")
     _validate_recrawl(cfg, need)
     _validate_text_index(cfg, need)
 

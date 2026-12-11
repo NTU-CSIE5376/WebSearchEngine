@@ -65,6 +65,7 @@ from isel.io import (
     file_lock,
     read_json,
 )
+from isel.notify import alert
 from isel.schedule import Window, cycle_at
 
 log = logging.getLogger(__name__)
@@ -998,8 +999,16 @@ def _expire_earlier(cfg: Config, golden_day: date) -> None:
         if day < golden_day:
             out = read_outcome(cfg, day)
             if out.status is Status.RUNNING:
-                write_outcome(cfg, replace(out, status=Status.FAILED,
-                                           error=StepError(None, "window_ended")))
+                out = replace(out, status=Status.FAILED, error=StepError(None, "window_ended"))
+                write_outcome(cfg, out)
+                _alert(cfg, out)
+
+
+def _alert(cfg: Config, out: Outcome) -> None:
+    """One message for a cycle that did not end `done`; call it after the write."""
+    if out.status is not Status.DONE:
+        alert(cfg, "refresh", out.golden_day, out.status, step=out.pending,
+              error=out.error and out.error.kind, live=out.audit and out.audit.live_label)
 
 
 def tick(cfg: Config, clock: Clock = utcnow, runner: Runner = spawn_runner) -> TickResult:
@@ -1034,7 +1043,9 @@ def tick(cfg: Config, clock: Clock = utcnow, runner: Runner = spawn_runner) -> T
         if isinstance(decision, Idle):
             return TickResult(w.golden_day, decision)
         if isinstance(decision, Finish):
-            write_outcome(cfg, finish(out, decision, ev, now))
+            final = finish(out, decision, ev, now)
+            write_outcome(cfg, final)
+            _alert(cfg, final)
             return TickResult(w.golden_day, decision)
         step = STEP[decision.step]
         _remove(cfg.work_dir / SCRATCH_DIR)     # a killed step leaves up to 100 GB here

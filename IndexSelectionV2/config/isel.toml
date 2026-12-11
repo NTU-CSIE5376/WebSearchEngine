@@ -424,6 +424,11 @@ poll_s = 300.0                           # `isel delta --loop`: seconds between 
 max_attempts = 2                         # failed ticks of one G before its record is failed;
                                          # an outage (lock, lost connection) is no attempt
 
+[notify]                                 # one message when refresh, delta or rank ends a
+                                         # golden day badly; docs/DESIGN.md §11
+webhook_env = "ISEL_ALERT_WEBHOOK"       # a Discord webhook URL; unset or empty: no message
+timeout_s = 10.0
+
 [rank]                                   # `isel rank --loop`: the rank rate of each
                                          # guard.month_days batch G, written into G's
                                          # coverage rows; docs/TEXT_INDEX.md
