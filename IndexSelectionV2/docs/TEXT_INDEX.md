@@ -998,6 +998,10 @@ resamples keywords:
 - A bundle fits the index it was trained on. On a 1.59M-page index the list rank feature
   moved 0.97 standard deviations, and `ltr.max_drift` refused both bundles. So run
   `rank --dry-run` with the bundles on each new index before G.
+- `ltr.max_drift` is 0.75. Dec 8's index rebuilt on the 12-06 list had no recrawl after
+  the swap yet, and body BM25 (`n_bb`) moved 0.65 there. An input read as zeros moved a
+  feature by 0.99 or more (`url_words`). A zero BM25 of anchor or description moves
+  nothing that any limit could catch.
 
 ## Found on the way
 

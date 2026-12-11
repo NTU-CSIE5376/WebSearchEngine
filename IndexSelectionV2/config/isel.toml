@@ -469,7 +469,8 @@ bundles = []                             # model directories under work/ltr, bes
                                          # ranking. A name pins its files by hash
 give_up_h = 6.0                          # an outage or a busy lock defers G until this long
                                          # after its guard window, then counts as a failure
-max_drift = 0.5                          # training sd that a feature's batch mean may move. On
-                                         # Dec 8 the largest was 0.14; an input read as zeros
-                                         # moved one by 0.85 or more
+max_drift = 0.75                         # training sd that a feature's batch mean may move.
+                                         # A list with no recrawl yet moved one by 0.65 on
+                                         # Dec 8; an input read as zeros moved one by 0.99
+                                         # or more
 num_threads = 4                          # of a prediction; the rank service has 4 CPUs
