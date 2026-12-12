@@ -184,6 +184,9 @@ services:
       ISEL_ALERT_WEBHOOK_FILE: /run/secrets/alert_webhook
       ISEL_METRICDB_RANK_DSN_FILE: /run/secrets/metricdb_rank_dsn
       OPENBLAS_NUM_THREADS: "1"         # the loop loads numpy through pyarrow and idles
+      # cpus: 4 is a quota, so LightGBM and Arrow would size their pools to all 144
+      # cores: loading a bundle (`ltr.mode`) starts one OpenMP thread per core.
+      OMP_NUM_THREADS: "4"
     secrets: [metricdb_rank_dsn, alert_webhook]
 
 secrets:

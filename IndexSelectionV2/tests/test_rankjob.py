@@ -283,6 +283,7 @@ def test_december_ranks_every_batch_day(base_cfg):
     assert rankjob.measure_from(dec8, cfg) == datetime(2026, 12, 8, 16, tzinfo=UTC)
     assert rankjob.next_golden_day(date(2026, 12, 1), cfg) == dec8
     assert rankjob.next_golden_day(date(2026, 12, 15), cfg) == date(2027, 1, 1)
+    assert (cfg.ltr.mode, len(cfg.ltr.bundles)) == ("on", 2) and base_cfg.ltr.mode == "off"
 
 
 def test_g_minus_1_builds_without_reading_metricdb(world):

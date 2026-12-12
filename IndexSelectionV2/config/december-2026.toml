@@ -37,3 +37,11 @@ mode = "dry_run"                         # Dec 7: a shadow run on the Dec 8 list
                                          # refused if that cycle has not swapped by 09:10.
                                          # Set "publish" for Dec 14 (G-1 of Dec 15) only
                                          # once the Dec 8 shadow checks out
+
+[ltr]
+mode = "on"                              # Dec 15: G's rank rate from the learned re-ranking.
+                                         # Dec 1 and 8 are final and keep the formula. Any
+                                         # bundle failure falls back to the next one, and
+                                         # at last to the formula (docs/TEXT_INDEX.md)
+bundles = ["20261211-dd7b1395031e",      # F, trained on Dec 1 and Dec 8 golden
+           "20261211-dbda12df8eeb"]      # F without the link features: needs no export

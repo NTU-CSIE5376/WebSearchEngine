@@ -293,7 +293,23 @@ same day.
     bundle or a crash after the commit gives the same numbers without a search. A G whose
     write began without the file keeps the formula. To rank a G again, delete its
     `.tops.parquet` and `.snapshot.json` before its record is final. A damaged file uses
-    an attempt.
+    an attempt. Saved tops fit G only if every scorer in them ranked every keyword of
+    G's rows: a keyword whose rows were gone while a bundle ranked is ranked again.
+  - *Fixed with the bundles*: a bundle's candidates read `text_index.prior_scaling_factor`
+    and `text_index.shards` from the config, and its list rank feature the index's
+    `sel_prior` (`prior_scale`). Change none of them while `ltr.mode` is not "off".
+  - *Switching it on* (`config/december-2026.toml` for Dec 15):
+    1. Copy each bundle directory of `ltr.bundles` into `work/ltr`, readable by the
+       service's user (1014:1015 on Host2).
+    2. Build the image and recreate only the rank service, before G-1's `rank.pull_start`
+       (15:00). The config is baked into the image and read at start. Restarting it from
+       then until the build ends stops the pull or the build; refresh need not restart,
+       and from G-2 02:15 a restart of refresh would stop the cycle that makes G's list.
+    3. After the write, the record's `ltr` names the bundle that ranked G (`official`),
+       the bundles that failed and why (`failed`), and the formula's counts
+       (`compared`). `rank --dry-run` re-ranks only a G with no snapshot yet, and
+       metricdb answers it only outside the guard window.
+    4. To switch it off before G's write, set `mode = "off"` and recreate rank again.
 - **Snapshot.** Metric records no measurement id: a strategy rerun deletes a keyword's
   `metric_url` rows and inserts new ones (new ids, flags false, `shard_id` NULL), and a
   re-measure rewrites the flags in place. So before it ranks, the job needs:
@@ -996,8 +1012,8 @@ resamples keywords:
 - No gain: phrase queries (0.00), the host's link totals (−0.01), the formula's own hits as
   a third pool (0.00), BM25 of anchor and description as features of their own (−0.05).
 - A bundle fits the index it was trained on. On a 1.59M-page index the list rank feature
-  moved 0.97 standard deviations, and `ltr.max_drift` refused both bundles. So run
-  `rank --dry-run` with the bundles on each new index before G.
+  moved 0.97 standard deviations, and `ltr.max_drift` refused both bundles, so G kept
+  the formula. Such a refusal shows only in the record's `ltr.failed`.
 - `ltr.max_drift` is 0.75. Dec 8's index rebuilt on the 12-06 list had no recrawl after
   the swap yet, and body BM25 (`n_bb`) moved 0.65 there. An input read as zeros moved a
   feature by 0.99 or more (`url_words`). A zero BM25 of anchor or description moves
