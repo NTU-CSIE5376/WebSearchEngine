@@ -1396,6 +1396,27 @@ def test_rows_that_metric_changes_during_the_re_ranking_are_read_again(ltr_world
     assert w.metric.is_ranked[7] is False
 
 
+def test_a_keyword_back_after_a_bundle_ranked_without_it_is_ranked_again(ltr_world):
+    # Before Metric's coverage rows, a bundle defers on a draft of every keyword, then
+    # ranks while gamma's rows are gone. Gamma comes back: the saved tops miss it.
+    w = ltr_world
+    saved = w.metric.coverage
+    w.metric.coverage = {t: {d: r for d, r in rows.items() if d < G}
+                         for t, rows in saved.items()}
+    w.rerank_errors = {LINKS: LockBusy("a refresh step")}
+    w.tick(MEASURE)
+    assert set(rankjob.read_tops(w.cfg, G).ranked[rankjob.FORMULA]) == set(TOP)
+    w.rerank_errors = {}
+    w.metric.rows[22] = [r for r in ROWS if r.keyword != "gamma"]
+    w.tick(MEASURE + timedelta(minutes=10))
+    assert set(rankjob.read_tops(w.cfg, G).ranked[LINKS]) == {"alpha", "beta"}
+    w.metric.rows[22], w.metric.coverage = list(ROWS), saved
+    w.tick(MEASURE + timedelta(minutes=20))
+    record = w.record()
+    assert (record.status, record.attempts) == (Status.DONE, 0)
+    assert record.ltr["official"] == LINKS and w.ranked() == LTR_RANKED
+
+
 def test_a_record_from_before_ltr_loads(world):
     old = RankRecord(G).to_json()
     del old["ltr"]

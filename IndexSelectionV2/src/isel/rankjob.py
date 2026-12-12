@@ -984,7 +984,9 @@ class Tops:
         return self.ranked[scorer].__getitem__
 
     def fits(self, index: str, rows: Sequence[GoldenRow]) -> bool:
-        return self.index == index and {r.keyword for r in rows} <= set(self.ranked[FORMULA])
+        # Every scorer: a bundle may have ranked a draft while some of its rows were gone.
+        keywords = {r.keyword for r in rows}
+        return self.index == index and all(keywords <= set(top) for top in self.ranked.values())
 
 
 def tops_path(cfg: Config, golden_day: date) -> Path:
