@@ -411,7 +411,7 @@ def cmd_ltr_train(cfg: Config, args: argparse.Namespace) -> Any:
     from isel.io import file_lock
 
     if not cfg.ltr.bundles:
-        raise SystemExit("ltr-train takes its recipe from ltr.bundles[0]; set ltr.bundles")
+        raise SystemExit("ltr-train takes its recipe from ltr.bundles; set ltr.bundles")
     golden_day = date.fromisoformat(args.golden_day)
     try:
         # The rank service trains under the same lock.
@@ -426,7 +426,7 @@ def cmd_ltr_backfill(cfg: Config, args: argparse.Namespace) -> Any:
     from isel.io import file_lock
 
     if not cfg.ltr.bundles:
-        raise SystemExit("ltr-backfill collects by ltr.bundles[0]'s recipe; set ltr.bundles")
+        raise SystemExit("ltr-backfill collects by the recipe of ltr.bundles; set ltr.bundles")
     golden_day = date.fromisoformat(args.golden_day)
     try:
         with file_lock(rankjob.rank_dir(cfg) / "lock"), rankjob.real_ports(cfg) as ports:

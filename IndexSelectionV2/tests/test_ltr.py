@@ -394,6 +394,20 @@ def test_a_bundle_appears_whole_or_not_at_all(tmp_path, monkeypatch):
     ltr.load_bundle(tmp_path, name)
 
 
+def test_the_recipe_comes_from_the_first_bundle_that_can_be_read(tmp_path):
+    cfg = small_cfg(tmp_path)
+    root = cfg.work_dir / ltr.LTR_DIR
+    first = _save(root)
+    second = _save(root, recipe=dataclasses.replace(RECIPE, history_batch=22))
+    cfg = replace(cfg, "ltr", bundles=[first, second])
+    assert ltr.candidate_recipe(cfg) == RECIPE
+    (root / first / ltr.META).write_text("{}")
+    assert ltr.candidate_recipe(cfg).history_batch == 22
+    (root / second / "model-0.txt").unlink()
+    with pytest.raises(LtrError, match=f"{first}: LtrError; {second}: LtrError"):
+        ltr.candidate_recipe(cfg)
+
+
 def test_a_bundle_with_a_feature_this_code_lacks_is_refused(tmp_path, monkeypatch):
     name = _save(tmp_path)
     monkeypatch.setattr(ltr, "FEATURES", ltr.FEATURES[:-1])

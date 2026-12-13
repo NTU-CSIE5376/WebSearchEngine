@@ -15,7 +15,7 @@ from opensearch_fakes import OpenSearchStub
 from isel import ltr, rankjob, textindex
 from isel.cli import main as cli_main
 from isel.config import load_config
-from isel.io import LockBusy, atomic_write_json, utc_id
+from isel.io import LockBusy, atomic_write_json, read_json, utc_id
 from isel.rankjob import (
     Batch,
     CoverageRow,
@@ -1377,6 +1377,27 @@ def test_a_bundle_that_fails_passes_the_whole_batch_to_the_next(ltr_world, error
     assert record.ltr["failed"] == {LINKS: reason}
 
 
+@pytest.mark.parametrize(("case", "text"), [
+    ("none", None),
+    ("links fails", f"on {HIST} (failed: {LINKS}, auto: none)"),
+    ("every one fails", f"on formula (failed: {LINKS}, {HIST}, auto: none)"),
+    ("decision refused", f"on {LINKS} (failed: none, auto: refused)")])
+def test_a_bundle_that_fails_or_a_refused_decision_alerts_with_names_only(ltr_world, alerts,
+                                                                           case, text):
+    w = ltr_world
+    secret = RuntimeError("password=hunter2")
+    if case == "links fails":
+        w.rerank_errors = {LINKS: secret}
+    elif case == "every one fails":
+        w.rerank_errors = {LINKS: secret, HIST: secret}
+    elif case == "decision refused":
+        _auto(w, trained_on=[22])
+    w.tick(MEASURE)
+    w.tick(MEASURE + timedelta(minutes=10))
+    assert w.record().status is Status.DONE
+    assert alerts == ([] if text is None else [f"isel rank ltr: golden day {G} ended {text}"])
+
+
 def test_when_every_bundle_fails_the_whole_batch_keeps_the_formula(ltr_world):
     w = ltr_world
     w.rerank_errors = {LINKS: textindex.TextIndexError("HTTP 400", 400), HIST: MemoryError()}
@@ -1786,6 +1807,28 @@ def test_a_training_error_uses_no_attempt_and_one_without_a_model_alerts(ltr_wor
     w.train_error = None
     w.tick(TRAIN + timedelta(minutes=10))
     assert w.trains == [NEXT_G, NEXT_G] and alerts[0][1] == {"why": "1 usable batches"}
+    assert not rankjob.ltr_unfinished_path(w.cfg, NEXT_G).exists()
+
+
+def test_a_training_that_kills_its_process_is_given_up_after_max_attempts(ltr_world, alerts):
+    w = ltr_world
+    _auto(w)
+    _done(w)
+    n = w.cfg.rank.max_attempts
+    w.train_error = KeyboardInterrupt()          # what the tick sees of a killed process
+    for k in range(n):
+        with pytest.raises(KeyboardInterrupt):
+            w.tick(TRAIN + timedelta(minutes=10 * k))
+    assert read_json(rankjob.ltr_unfinished_path(w.cfg, NEXT_G)) == {"began": n}
+    out = w.tick(TRAIN + timedelta(minutes=10 * n))
+    decision = read_json(rankjob.ltr_decision_path(w.cfg, NEXT_G))
+    assert out["decision"] == "trainltr" and len(w.trains) == n
+    assert (decision["adopted"], decision["bundle"], decision["why"]) == (
+        False, None, f"{n} trainings of {NEXT_G} ended before they finished")
+    assert not rankjob.ltr_unfinished_path(w.cfg, NEXT_G).exists()
+    assert len(alerts) == 1 and "without a new model" in alerts[0]
+    w.tick(TRAIN + timedelta(minutes=10 * (n + 1)))
+    assert len(w.trains) == n and w.record(NEXT_G).attempts == 0
 
 
 def test_dry_run_reports_the_training_of_the_next_g(ltr_world):
@@ -1814,9 +1857,10 @@ def test_dry_run_reports_both_rankings_and_saves_nothing(ltr_world):
     assert w.metric.writes == 0 and not (w.cfg.work_dir / "rank").exists()
 
 
-def test_dry_run_does_not_wait_for_an_outage(ltr_world):
+def test_dry_run_does_not_wait_for_an_outage(ltr_world, alerts):
     w = ltr_world
     w.links_error = LockBusy("a refresh step")
     out = dry_run(w.cfg, w.ports(Clock(MEASURE)), Clock(MEASURE))
     assert out["would"] in ("pin", "rankbatch") and out["ltr"]["official"] == HIST
     assert "a refresh step held the work lock" in out["ltr"]["failed"][LINKS]
+    assert alerts == []

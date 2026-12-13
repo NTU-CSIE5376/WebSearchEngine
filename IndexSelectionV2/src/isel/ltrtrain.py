@@ -93,7 +93,6 @@ class Labeled:
     formula: dict[str, list[str]]              # the text_index formula's top k
     golden: tuple[GoldenRow, ...]              # the snapshot's rows of a golden tag
     history_batch: int
-    rows: ltr.Rows                             # of `keywords`: what another bundle ranks
 
 
 def provenance(rows: ltr.Rows, index: str, batch_id: int, recipe: ltr.Recipe) -> list[str]:
@@ -166,7 +165,7 @@ def labeled(cfg: Config, day: date, recipe: ltr.Recipe, features: Sequence[str],
     y = np.array([i in ids[kw] for kw, found in zip(keywords, pages, strict=True)
                   for i, _ in found], np.float32)
     return Labeled(day, snapshot.batch_id, created, x, y, pages, keywords,
-                   {kw: formula[kw] for kw in keywords}, golden, last, rows)
+                   {kw: formula[kw] for kw in keywords}, golden, last)
 
 
 def _design(batches: Sequence[Labeled], label: Callable[[Labeled], np.ndarray]
@@ -266,8 +265,10 @@ def _baseline(cfg: Config, test: Labeled, model: Mapping[str, list[str]]) -> dic
     the batches it learned from, `test`'s is not one, and its history ends before `test`:
     else the comparison would favour it. It can if `ltr.rerank` takes the rows: as on G,
     any error passes to the next. Without one, `bundle` is None and the gate skips it.
+    Only `test`'s rows are read again, so the other batches' candidates are not kept.
     """
     root = cfg.work_dir / ltr.LTR_DIR
+    rows = ltr.read_rows(ltr_rows_path(cfg, test.day)).only(test.keywords)
     skipped: dict[str, str] = {}
     for name in cfg.ltr.bundles:
         try:
@@ -277,7 +278,7 @@ def _baseline(cfg: Config, test: Labeled, model: Mapping[str, list[str]]) -> dic
                 raise ltr.LtrError("its notes do not name the batches it learned from")
             if test.batch_id in trained_on or bundle.recipe.history_batch >= test.batch_id:
                 raise ltr.LtrError(f"it learned from batch {test.batch_id}")
-            tops, _ = ltr.rerank(cfg, name, test.rows)
+            tops, _ = ltr.rerank(cfg, name, rows)
         except Exception as exc:
             log.warning("%s is no baseline for %s: %s", name, test.day, exc)
             skipped[name] = _reason(exc)
@@ -311,7 +312,7 @@ def gate(folds: Sequence[dict[str, Any]], placebo: dict[str, Any], baseline: dic
 def _train(cfg: Config, golden_day: date) -> dict[str, Any]:
     a = cfg.ltr.auto
     root = cfg.work_dir / ltr.LTR_DIR
-    recipe = ltr.load_bundle(root, cfg.ltr.bundles[0]).recipe
+    recipe = ltr.candidate_recipe(cfg)
     features = FEATURE_SETS[a.features]
     golden_table = read_golden(cfg.work_dir)
     batches: list[Labeled] = []
@@ -423,7 +424,7 @@ def backfill(cfg: Config, ports: Ports, golden_day: date,
     ev = Evidence(batch, snapshot.rows, {}, None, tuple(ports.builds()), pin=index)
     rows = ltr_rows(cfg, golden_day, ev, ports, index, formula, clock, wait_for_links=True,
                     dry=True)
-    recipe = ltr.load_bundle(cfg.work_dir / ltr.LTR_DIR, cfg.ltr.bundles[0]).recipe
+    recipe = ltr.candidate_recipe(cfg)
     problems = provenance(rows, index, snapshot.batch_id, recipe)
     if problems:
         raise Unusable("; ".join(problems))

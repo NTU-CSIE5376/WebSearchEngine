@@ -1296,6 +1296,15 @@ def make_tops(cfg: Config, golden_day: date, ev: Evidence, ports: Ports, index: 
     return tops
 
 
+def _alert_ltr(cfg: Config, golden_day: date, tops: Tops) -> None:
+    """Says that a bundle could not rank G or G's decision was refused: names only."""
+    failed = tops.facts.get("failed") or {}
+    refused = (tops.facts.get("auto") or {}).get("refused")
+    if failed or refused:
+        alert(cfg, "rank ltr", golden_day, f"on {tops.official}",
+              failed=", ".join(failed) or None, auto="refused" if refused else None)
+
+
 def _compared(ltr: Mapping[str, Any] | None, tops: Tops, key: str,
               count: Callable[[Callable[[str], list[str]]], Any]) -> dict[str, Any]:
     """The record's `ltr`: the facts, and the counts of the scorer that is not official."""
@@ -1461,7 +1470,7 @@ def _step(cfg: Config, now: datetime, record: RankRecord, ports: Ports, clock: C
         elif isinstance(decision, RankBatch):
             pin = pinned(ev)
             assert pin is not None, "plan ranks only with a pinned index"
-            make_tops(cfg, g, ev, ports, pin.index, clock)
+            _alert_ltr(cfg, g, make_tops(cfg, g, ev, ports, pin.index, clock))
             # It took minutes, and a snapshot of rows that changed since would refuse G
             # for good.
             ev = observe(cfg, g, ports)
@@ -1483,8 +1492,34 @@ def _step(cfg: Config, now: datetime, record: RankRecord, ports: Ports, clock: C
             return decision, record
 
 
-def _early_step(cfg: Config, now: datetime, record: RankRecord,
-                ports: Ports) -> tuple[Decision, RankRecord]:
+def ltr_unfinished_path(cfg: Config, golden_day: date) -> Path:
+    """How many of the job's trainings of G began; it goes once one ends."""
+    return ltr_decision_path(cfg, golden_day).with_suffix(".unfinished.json")
+
+
+def _train_ltr(cfg: Config, golden_day: date, ports: Ports, clock: Clock) -> dict[str, Any]:
+    """G's training, unless `rank.max_attempts` of them began and did not end.
+
+    A process that died or a decision that could not be written leaves the count. At
+    the limit it writes a decision that adopts nothing, so a crash is not repeated at
+    every tick until G-1's pull time. `isel ltr-train` does not count.
+    """
+    path = ltr_unfinished_path(cfg, golden_day)
+    began = (read_json(path) or {}).get("began", 0)
+    if began >= cfg.rank.max_attempts:
+        out = {"golden_day": golden_day.isoformat(), "adopted": False, "bundle": None,
+               "trained_on": [], "why": f"{began} trainings of {golden_day} ended before "
+                                        "they finished", "trained_at": clock().isoformat()}
+        atomic_write_json(ltr_decision_path(cfg, golden_day), out)
+    else:
+        atomic_write_json(path, {"began": began + 1})
+        out = ports.train(golden_day)
+    path.unlink(missing_ok=True)
+    return out
+
+
+def _early_step(cfg: Config, now: datetime, record: RankRecord, ports: Ports,
+                clock: Clock) -> tuple[Decision, RankRecord]:
     """A scheduled tick before G-1's pull time: G's training, a pre-pull, or idle.
 
     It reads only the live run, the dataset's pull record and whether G has a training
@@ -1496,7 +1531,7 @@ def _early_step(cfg: Config, now: datetime, record: RankRecord,
                   ltr_decided=ltr_decision_path(cfg, record.golden_day).exists())
     decision = plan(cfg, now, record, ev, scheduled=True)
     if isinstance(decision, TrainLtr):
-        out = ports.train(record.golden_day)
+        out = _train_ltr(cfg, record.golden_day, ports, clock)
         if not out.get("adopted"):
             alert(cfg, "rank ltr-train", record.golden_day, "without a new model",
                   why=out.get("why"))
@@ -1527,7 +1562,7 @@ def tick(cfg: Config, ports: Ports, clock: Clock = utcnow,
             decision: Decision | None = waiting(cfg, now, record, scheduled)
             if decision is None and scheduled and utc(now) < work_from(g, cfg.rank):
                 try:
-                    decision, record = _early_step(cfg, now, record, ports)
+                    decision, record = _early_step(cfg, now, record, ports, clock)
                 except Exception as exc:
                     if not transient(exc):
                         log.exception("early tick of %s failed", g)
@@ -1788,8 +1823,7 @@ def real_ports(cfg: Config) -> Iterator[Ports]:
                 wait_for_links: bool) -> Rows:
         from isel import ltr
 
-        recipe = ltr.load_bundle(cfg.work_dir / ltr.LTR_DIR, cfg.ltr.bundles[0]).recipe
-        return ltr.collect(cfg, client, recipe, index, keywords, created_at,
+        return ltr.collect(cfg, client, ltr.candidate_recipe(cfg), index, keywords, created_at,
                            wait_for_links=wait_for_links)
 
     def rerank(bundle: str, rows: Rows) -> tuple[dict[str, list[str]], dict[str, Any]]:

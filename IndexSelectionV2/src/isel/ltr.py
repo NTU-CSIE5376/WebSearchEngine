@@ -404,6 +404,25 @@ def load_bundle(root: Path, name: str) -> Bundle:
         History(recipe, pq.read_table(pa.BufferReader(files[HISTORY]))), meta["notes"])
 
 
+def candidate_recipe(cfg: Config) -> Recipe:
+    """The recipe the candidates are collected and learned by: the first readable bundle's.
+
+    Every bundle of a batch must share its candidates (`rerank`), so one that cannot be
+    read does not stop the others.
+
+    Raises:
+        LtrError: If no bundle of `ltr.bundles` can be read.
+    """
+    problems = []
+    for name in cfg.ltr.bundles:
+        try:
+            return load_bundle(cfg.work_dir / LTR_DIR, name).recipe
+        except Exception as exc:
+            log.warning("bundle %s cannot give the recipe: %s", name, exc)
+            problems.append(f"{name}: {type(exc).__name__}")
+    raise LtrError(f"no bundle of ltr.bundles can be read ({'; '.join(problems)})")
+
+
 # ---------------------------------------------------------------- ranking a batch
 
 

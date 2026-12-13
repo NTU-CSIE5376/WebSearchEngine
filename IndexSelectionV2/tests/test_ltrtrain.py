@@ -235,6 +235,32 @@ def test_without_a_bundle_to_compare_the_gate_skips_the_comparison(cfg):
     assert decision["adopted"] and decision["baseline"]["bundle"] is None
 
 
+def test_newest_rows_gone_before_the_comparison_adopt_nothing(cfg, monkeypatch):
+    _world(cfg)
+    newest, real = max(DAYS), ltrtrain.labeled
+
+    def labeled(cfg, day, *args):
+        out = real(cfg, day, *args)
+        if day == newest:      # the comparison reads them again; the batches keep none
+            rankjob.ltr_rows_path(cfg, day).unlink()
+        return out
+
+    monkeypatch.setattr(ltrtrain, "labeled", labeled)
+    decision = ltrtrain.train_next(cfg, NEXT)
+    assert not decision["adopted"] and decision["why"] == "the training failed: FileNotFoundError"
+    assert not list((cfg.work_dir / ltr.LTR_DIR).glob("20261216-*"))
+
+
+def test_a_first_bundle_that_cannot_be_read_does_not_stop_the_training(cfg):
+    _world(cfg)
+    cfg = replace(cfg, "ltr", bundles=["20261101-000000000000", *cfg.ltr.bundles])
+    decision = ltrtrain.train_next(cfg, NEXT)
+    assert decision["adopted"] and "is missing" in decision["baseline"]["skipped"][
+        "20261101-000000000000"]
+    bundle = ltr.load_bundle(cfg.work_dir / ltr.LTR_DIR, decision["bundle"])
+    assert bundle.recipe == dataclasses.replace(RECIPE, history_batch=22)
+
+
 def test_the_drift_reference_is_every_candidate_like_the_ones_ranked(cfg):
     _world(cfg)
     day = date(2026, 11, 1)
