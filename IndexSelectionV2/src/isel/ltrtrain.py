@@ -128,17 +128,21 @@ def labeled(cfg: Config, day: date, recipe: ltr.Recipe, features: Sequence[str],
     """A past G's training rows.
 
     Raises:
-        Unusable: If G is not done, lacks a file, or fails `provenance`.
+        Unusable: If G is not done, lacks a file or cannot read one, or fails `provenance`.
     """
-    record = read_record(cfg, day)
+    try:
+        record = read_record(cfg, day)
+        saved = read_json(snapshot_path(cfg, day))
+        snapshot, index = ((None, None) if saved is None
+                           else (Snapshot.from_json(saved["snapshot"]), saved["index"]))
+        rows = ltr.read_rows(ltr_rows_path(cfg, day))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise Unusable(f"its files cannot be read ({type(exc).__name__})") from exc
     if record.status is not Status.DONE:
         raise Unusable(f"its rank record is {record.status}")
-    saved = read_json(snapshot_path(cfg, day))
-    if saved is None:
+    if snapshot is None:
         raise Unusable("it has no snapshot")
-    snapshot = Snapshot.from_json(saved["snapshot"])
-    rows = ltr.read_rows(ltr_rows_path(cfg, day))
-    problems = provenance(rows, saved["index"], snapshot.batch_id, recipe)
+    problems = provenance(rows, index, snapshot.batch_id, recipe)
     if set(features) & set(ltr.LINK_FEATURES) and rows.links is None:
         problems.append("its rows have no inlinks")
     golden = _golden_rows(cfg, snapshot)
@@ -194,15 +198,14 @@ def _shuffled(seed: int) -> Callable[[Labeled], np.ndarray]:
 
 
 def fit(cfg: Config, batches: Sequence[Labeled], seeds: int,
-        label: Callable[[Labeled], np.ndarray] = lambda b: b.y
-        ) -> tuple[list[lgb.Booster], np.ndarray]:
-    """One model per seed on every batch's rows, and the training matrix."""
+        label: Callable[[Labeled], np.ndarray] = lambda b: b.y) -> list[lgb.Booster]:
+    """One model per seed on every batch's rows."""
     a = cfg.ltr.auto
     x, y, groups = _design(batches, label)
     params = {**a.params, "num_threads": cfg.ltr.num_threads}
     # A Dataset is bound to the first model's parameters: one per seed.
     return [lgb.train({**params, "seed": s}, lgb.Dataset(x, y, group=groups), a.trees)
-            for s in range(seeds)], x
+            for s in range(seeds)]
 
 
 def _rates(cfg: Config, b: Labeled, tops: dict[str, list[str]]) -> tuple[dict[str, Any], set]:
@@ -226,7 +229,7 @@ def evaluate(cfg: Config, boosters: Sequence[lgb.Booster], b: Labeled,
 def _fold(cfg: Config, train: Sequence[Labeled], test: Labeled, host_cap: int,
           seeds: int, label: Callable[[Labeled], np.ndarray] = lambda b: b.y
           ) -> dict[str, Any]:
-    boosters, _ = fit(cfg, train, seeds, label)
+    boosters = fit(cfg, train, seeds, label)
     model, model_urls = _rates(cfg, test, evaluate(cfg, boosters, test, host_cap))
     formula, formula_urls = _rates(cfg, test, test.formula)
     queries: dict[str, set[str]] = {}
@@ -265,7 +268,11 @@ def _train(cfg: Config, golden_day: date) -> dict[str, Any]:
     seen: list[dict[str, Any]] = []
     first_of: dict[int, date] = {}
     for path in sorted((cfg.work_dir / LTR_ROWS_DIR).glob("*.parquet")):
-        day = date.fromisoformat(path.stem)
+        try:
+            day = date.fromisoformat(path.stem)
+        except ValueError:
+            log.warning("%s is no golden day's rows; left out", path)
+            continue
         if day >= golden_day:
             continue
         try:
@@ -294,11 +301,12 @@ def _train(cfg: Config, golden_day: date) -> dict[str, Any]:
     why = gate(out["folds"], out["placebo"])
     if why is not None:
         return {**out, "why": why}
-    boosters, x = fit(cfg, batches, a.seeds)
+    boosters = fit(cfg, batches, a.seeds)
     history, last = ltr.history_before(golden_table, _midnight(golden_day))
+    # The drift reference is every candidate, like the ones the bundle will rank.
     name = ltr.save_bundle(
-        root, golden_day.strftime("%Y%m%d"), replace(recipe, history_batch=last), features, x,
-        boosters, history, {
+        root, golden_day.strftime("%Y%m%d"), replace(recipe, history_batch=last), features,
+        np.vstack([b.x for b in batches]), boosters, history, {
             "kind": "auto", "golden_day": golden_day.isoformat(), "params": a.params,
             "trees": a.trees, "trained_on": [b.batch_id for b in batches],
             "days": [b.day.isoformat() for b in batches],
@@ -322,7 +330,8 @@ def train_next(cfg: Config, golden_day: date,
         decision.update(_train(cfg, golden_day))
     except Exception as exc:
         log.exception("ltr training of %s failed", golden_day)
-        decision["why"] = f"the training failed: {_reason(exc)}"
+        # `why` goes into the alert, which holds no exception text: that is in `error`.
+        decision.update(why=f"the training failed: {type(exc).__name__}", error=_reason(exc))
     decision["trained_at"] = clock().isoformat()
     decision["seconds"] = round((clock() - started).total_seconds())
     atomic_write_json(ltr_decision_path(cfg, golden_day), decision)
@@ -360,7 +369,8 @@ def backfill(cfg: Config, ports: Ports, golden_day: date,
     else:
         formula = {kw: ports.search(index, kw) for kw in keywords}
     ev = Evidence(batch, snapshot.rows, {}, None, tuple(ports.builds()), pin=index)
-    rows = ltr_rows(cfg, golden_day, ev, ports, index, formula, clock, dry=True)
+    rows = ltr_rows(cfg, golden_day, ev, ports, index, formula, clock, wait_for_links=True,
+                    dry=True)
     recipe = ltr.load_bundle(cfg.work_dir / ltr.LTR_DIR, cfg.ltr.bundles[0]).recipe
     problems = provenance(rows, index, snapshot.batch_id, recipe)
     if problems:

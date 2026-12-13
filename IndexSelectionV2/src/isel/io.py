@@ -12,8 +12,9 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -87,6 +88,26 @@ def commit_file(tmp: Path, final: Path) -> None:
     with tmp.open("rb") as fh:
         os.fsync(fh.fileno())
     os.replace(tmp, final)
+    _fsync_dir(final.parent)
+
+
+def write_dir_atomic(final: Path, files: Mapping[str, bytes]) -> None:
+    """Writes `files` into the new directory `final`: it appears whole or not at all.
+
+    They are written into the hidden `.<name>.tmp` beside it, which a crash may leave and
+    the next write replaces, and renamed into place once every file is durable.
+    """
+    tmp = final.with_name(f".{final.name}{TMP_SUFFIX}")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True)
+    for name, data in files.items():
+        with (tmp / name).open("wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+    _fsync_dir(tmp)
+    os.rename(tmp, final)
     _fsync_dir(final.parent)
 
 

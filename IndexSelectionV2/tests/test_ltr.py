@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 from datetime import UTC, datetime
 from math import log, log1p
 
@@ -225,7 +226,8 @@ def world(tmp_path, stub):
 
 
 def _rerank(cfg, client, name, keywords, created=CREATED):
-    return ltr.rerank(cfg, name, ltr.collect(cfg, client, RECIPE, INDEX, keywords, created))
+    return ltr.rerank(cfg, name, ltr.collect(cfg, client, RECIPE, INDEX, keywords, created,
+                                             wait_for_links=True))
 
 
 def test_candidates_are_the_union_of_the_pools_with_every_field_score(world, stub):
@@ -274,18 +276,42 @@ def test_a_bundle_without_link_features_needs_no_export(world, tmp_path, export)
         (tmp_path / "full" / "export" / "_meta.json").unlink()
     # An export that started after the batch may know pages its answers led to.
     created = datetime(2026, 12, 13, 2, 20, tzinfo=UTC) if export != "missing" else CREATED
-    rows = ltr.collect(cfg, client, RECIPE, INDEX, ["alpha"], created)
+    rows = ltr.collect(cfg, client, RECIPE, INDEX, ["alpha"], created, wait_for_links=True)
     assert rows.links is None and len(rows.cands["alpha"]) == 4
-    with pytest.raises(LtrError, match="no inlinks from an export older than the batch"):
+    why = "no finished export" if export == "missing" else "after the batch was created"
+    with pytest.raises(LtrError, match=f"have no inlinks: .*{why}"):
         ltr.rerank(cfg, _save(tmp_path / "ltr"), rows)
     features = (*ltr.TEXT_FEATURES, *ltr.HISTORY_FEATURES)
     tops, facts = ltr.rerank(cfg, _save(tmp_path / "ltr", features), rows)
     assert tops["alpha"] == [BIG, "8", "9"] and "export" not in facts
 
 
+def test_a_refresh_step_holds_the_inlinks_back_only_while_the_job_waits(world):
+    cfg, client = world
+    with work_lock(cfg, exclusive=True):
+        with pytest.raises(LockBusy):
+            ltr.collect(cfg, client, RECIPE, INDEX, ["alpha"], CREATED, wait_for_links=True)
+        rows = ltr.collect(cfg, client, RECIPE, INDEX, ["alpha"], CREATED,
+                           wait_for_links=False)
+    assert rows.links is None and len(rows.cands["alpha"]) == 4
+    assert rows.meta["links_missing"] == "a refresh step held the work lock"
+
+
+def test_an_export_that_cannot_be_read_leaves_only_the_inlinks_out(world, tmp_path):
+    cfg, client = world
+    for part in (tmp_path / "full" / "export").glob("shard=*/part-*.parquet"):
+        part.write_bytes(b"not parquet")
+    rows = ltr.collect(cfg, client, RECIPE, INDEX, ["alpha"], CREATED, wait_for_links=True)
+    assert rows.links is None and len(rows.cands["alpha"]) == 4
+    assert rows.meta["links_missing"].startswith("the export cannot be read (")
+    features = (*ltr.TEXT_FEATURES, *ltr.HISTORY_FEATURES)
+    assert ltr.rerank(cfg, _save(tmp_path / "ltr", features), rows)[0]["alpha"] == [BIG, "8", "9"]
+
+
 def test_saved_rows_rank_as_the_collected_ones(world, tmp_path):
     cfg, client = world
-    rows = ltr.collect(cfg, client, RECIPE, INDEX, ["nothing", "alpha"], CREATED)
+    rows = ltr.collect(cfg, client, RECIPE, INDEX, ["nothing", "alpha"], CREATED,
+                       wait_for_links=True)
     rows = dataclasses.replace(rows, meta={**rows.meta, "batch_id": 25})
     ltr.save_rows(tmp_path / "rows.parquet", rows)
     back = ltr.read_rows(tmp_path / "rows.parquet")
@@ -301,7 +327,7 @@ def test_saved_rows_rank_as_the_collected_ones(world, tmp_path):
 
 def test_a_bundle_of_other_candidates_cannot_rank_the_rows(world, tmp_path):
     cfg, client = world
-    rows = ltr.collect(cfg, client, RECIPE, INDEX, ["alpha"], CREATED)
+    rows = ltr.collect(cfg, client, RECIPE, INDEX, ["alpha"], CREATED, wait_for_links=True)
     other = _save(tmp_path / "ltr", recipe=dataclasses.replace(RECIPE, pool_k=100))
     with pytest.raises(LtrError, match="other candidates"):
         ltr.rerank(cfg, other, rows)
@@ -348,6 +374,23 @@ def test_a_bundle_name_pins_every_file(tmp_path):
         with pytest.raises(LtrError, match="is missing"):
             ltr.load_bundle(tmp_path, name)
         path.write_bytes(data)
+    ltr.load_bundle(tmp_path, name)
+
+
+def test_a_bundle_appears_whole_or_not_at_all(tmp_path, monkeypatch):
+    real = os.rename
+
+    def crash(src, dst):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "rename", crash)
+    with pytest.raises(OSError):
+        _save(tmp_path)
+    assert [p.name for p in tmp_path.iterdir()] == [p.name for p in tmp_path.glob(".*.tmp")]
+    # The next save replaces what the crash left.
+    monkeypatch.setattr(os, "rename", real)
+    name = _save(tmp_path)
+    assert [p.name for p in tmp_path.iterdir()] == [name]
     ltr.load_bundle(tmp_path, name)
 
 

@@ -413,9 +413,12 @@ def cmd_ltr_train(cfg: Config, args: argparse.Namespace) -> Any:
     if not cfg.ltr.bundles:
         raise SystemExit("ltr-train takes its recipe from ltr.bundles[0]; set ltr.bundles")
     golden_day = date.fromisoformat(args.golden_day)
-    # The rank service trains under the same lock.
-    with file_lock(rankjob.rank_dir(cfg) / "lock"):
-        return ltrtrain.train_next(cfg, golden_day)
+    try:
+        # The rank service trains under the same lock.
+        with file_lock(rankjob.rank_dir(cfg) / "lock"):
+            return ltrtrain.train_next(cfg, golden_day)
+    except LockBusy as exc:
+        raise SystemExit(f"ltr-train: {exc}; run it again when the rank tick ends") from exc
 
 
 def cmd_ltr_backfill(cfg: Config, args: argparse.Namespace) -> Any:
@@ -425,11 +428,14 @@ def cmd_ltr_backfill(cfg: Config, args: argparse.Namespace) -> Any:
     if not cfg.ltr.bundles:
         raise SystemExit("ltr-backfill collects by ltr.bundles[0]'s recipe; set ltr.bundles")
     golden_day = date.fromisoformat(args.golden_day)
-    with file_lock(rankjob.rank_dir(cfg) / "lock"), rankjob.real_ports(cfg) as ports:
-        try:
+    try:
+        with file_lock(rankjob.rank_dir(cfg) / "lock"), rankjob.real_ports(cfg) as ports:
             return ltrtrain.backfill(cfg, ports, golden_day)
-        except ltrtrain.Unusable as exc:
-            raise SystemExit(f"ltr-backfill {golden_day}: {exc}") from exc
+    except ltrtrain.Unusable as exc:
+        raise SystemExit(f"ltr-backfill {golden_day}: {exc}") from exc
+    except LockBusy as exc:
+        raise SystemExit(f"ltr-backfill {golden_day}: {exc}; run it again when the rank "
+                         "tick or the refresh step ends") from exc
 
 
 def cmd_notify_test(cfg: Config, args: argparse.Namespace) -> Any:

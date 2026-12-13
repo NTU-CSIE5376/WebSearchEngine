@@ -51,7 +51,14 @@ import pyarrow.parquet as pq
 from sklearn.feature_extraction.text import TfidfVectorizer
 
 from isel.config import Config, TextIndexCfg
-from isel.io import open_duckdb, read_json, sql_str, write_parquet_atomic
+from isel.io import (
+    LockBusy,
+    open_duckdb,
+    read_json,
+    sql_str,
+    write_dir_atomic,
+    write_parquet_atomic,
+)
 from isel.textindex import PRIOR_FIELD, OpenSearch, cap_hosts, msearch, query_body
 
 log = logging.getLogger(__name__)
@@ -361,9 +368,7 @@ def save_bundle(root: Path, day: str, recipe: Recipe, features: Sequence[str], x
     if (root / name).exists():           # the same training again: the same bytes
         load_bundle(root, name)
         return name
-    (root / name).mkdir(parents=True)
-    for file, data in {**files, META: meta}.items():
-        (root / name / file).write_bytes(data)
+    write_dir_atomic(root / name, {**files, META: meta})
     return name
 
 
@@ -494,14 +499,16 @@ def candidates(client: OpenSearch, t: TextIndexCfg, recipe: Recipe, index: str,
 
 
 def collect(cfg: Config, client: OpenSearch, recipe: Recipe, index: str,
-            keywords: Sequence[str], created_at: datetime) -> Rows:
+            keywords: Sequence[str], created_at: datetime, *, wait_for_links: bool) -> Rows:
     """Every keyword's candidates on `index`, with inlinks from an export older than the batch.
 
-    `created_at` is the batch's creation. Without a finished export, or with a later one,
-    the rows have no inlinks: a bundle with link features then cannot rank them.
+    `created_at` is the batch's creation. The inlinks are optional: without a finished
+    export, with a later one, or with one that cannot be read, the rows have none, so only
+    a bundle with link features cannot rank them. `meta["links_missing"]` says why. A
+    refresh step that holds the work lock raises only while `wait_for_links`.
 
     Raises:
-        LockBusy: If a refresh step holds the work lock.
+        LockBusy: If a refresh step holds the work lock while `wait_for_links`.
         TextIndexError: If a search fails.
     """
     started = time.monotonic()
@@ -509,19 +516,30 @@ def collect(cfg: Config, client: OpenSearch, recipe: Recipe, index: str,
     cands: dict[str, list[Candidate]] = {}
     for kw in sorted(set(keywords)):
         tokens[kw], cands[kw] = candidates(client, cfg.text_index, recipe, index, kw)
-    links, export = None, None
+    links, export, missing = None, None, None
     try:
         found, export = read_links(cfg, [c.url for found in cands.values() for c in found])
+    except LockBusy:
+        if wait_for_links:
+            raise
+        missing = "a refresh step held the work lock"
     except LtrError as exc:
-        log.warning("%s: candidates without inlinks: %s", index, exc)
+        missing = str(exc)
+    except Exception as exc:
+        log.exception("%s: the export cannot be read", index)
+        # The class only: the record keeps no exception text.
+        missing = f"the export cannot be read ({type(exc).__name__})"
     else:
         if datetime.fromisoformat(export) < created_at:
             links = found
         else:
-            log.warning("%s: candidates without inlinks: the export started at %s, after "
-                        "the batch was created at %s", index, export, created_at.isoformat())
+            missing = (f"the export started at {export}, after the batch was created at "
+                       f"{created_at.isoformat()}")
+    if missing is not None:
+        log.warning("%s: candidates without inlinks: %s", index, missing)
     return Rows(recipe, index, tokens, cands, links,
-                {"export_started_at": export, "collect_s": round(time.monotonic() - started)})
+                {"export_started_at": export, "links_missing": missing,
+                 "collect_s": round(time.monotonic() - started)})
 
 
 def matrix(rows: Rows, recipe: Recipe, history: History, features: Sequence[str]
@@ -540,8 +558,8 @@ def matrix(rows: Rows, recipe: Recipe, history: History, features: Sequence[str]
     x, names = np.vstack(blocks), (*TEXT_FEATURES, *HISTORY_FEATURES)
     if set(features) & set(LINK_FEATURES):
         if rows.links is None:
-            raise LtrError(f"the candidates on {rows.index} have no inlinks from an export "
-                           "older than the batch")
+            why = rows.meta.get("links_missing") or "no export older than the batch"
+            raise LtrError(f"the candidates on {rows.index} have no inlinks: {why}")
         urls = [url for found in pages for _, url in found]
         x, names = np.hstack([x, link_features(rows.links, urls)]), FEATURES
     return x[:, [names.index(f) for f in features]], pages

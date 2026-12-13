@@ -292,12 +292,14 @@ same day.
     which holds the candidate and feature settings and each file's sha256. Its name ends
     in the hash of `meta.json`, so the config pins every byte. Put the bundle without
     the link features second: it needs no export.
-  - *Failures*: a missing or changed file, no finished export, an HTTP error, or a
-    feature whose mean moved more than `ltr.max_drift` training standard deviations
-    passes the whole batch to the next bundle, and at last to the formula. The reasons
-    are in `ltr.failed`, and no attempt is used. A node that does not answer, a 429 or
-    503, or a refresh step that holds the work lock defers G instead, until
-    `ltr.give_up_h` after G's `measure_from`. The formula's ranking is saved first, as a
+  - *Failures*: a missing or changed file, an HTTP error, or a feature whose mean moved
+    more than `ltr.max_drift` training standard deviations passes the whole batch to the
+    next bundle, and at last to the formula. The reasons are in `ltr.failed`, and no
+    attempt is used. The inlinks are optional: with no finished export, a later one, or
+    one that cannot be read, only the bundles with link features fail. A node that does
+    not answer, a 429 or 503, or a refresh step that holds the work lock defers G
+    instead, until `ltr.give_up_h` after G's `measure_from`; after it the candidates go
+    without inlinks. The formula's ranking is saved first, as a
     draft, so a deferred G does not search it again. The draft also counts the processes
     that died in a bundle (an OOM kill, a recreated container); after
     `rank.max_attempts` of them the bundle is passed over. A node that never answers
@@ -337,7 +339,8 @@ same day.
   every keyword's pages on G's pinned index with their BM25, list rank and inlinks, the
   formula's top 10, and when the batch was created, the index built and its list cut.
   All bundles of G score these rows, and a process that died after the collection reads
-  them again. From `ltr.auto.train_start` on G-`train_days_before` until G-1's
+  them again. Rows that cannot be saved still rank G: the record's `ltr.rows_unsaved`
+  names the error, and no later bundle learns from G. From `ltr.auto.train_start` on G-`train_days_before` until G-1's
   `rank.pull_start`, a tick trains G's bundle on the rows of every done G before it, and
   writes the decision to `work/ltr/auto/<G>.json`. G then tries that bundle before
   `ltr.bundles`; the record's `ltr.auto` says which one it was and why.
@@ -363,10 +366,15 @@ same day.
     if the newest fold beats the formula with a keyword-bootstrap 95 % interval above 0,
     the folds' mean gain is not negative, and a model of labels shuffled within each
     keyword does not beat the formula by the same test. Then it is trained on every
-    usable batch. Fewer than `ltr.auto.min_batches` usable batches adopt nothing.
+    usable batch, and its drift reference is every candidate
+    of them, like the ones it ranks. Fewer than `ltr.auto.min_batches` usable batches
+    adopt nothing.
   - *Failures* adopt nothing: G uses `ltr.bundles` and the formula as before, and an
-    alert says why. An error is written as the decision, so no tick retries it; delete
-    the decision, or run `ltr-train`, to train again. A training uses no attempt of G.
+    alert says why. An error is written as the decision, so no tick retries it: `why`
+    names its class, `error` its message. Delete the decision, or run `ltr-train`, to
+    train again. A training uses no attempt of G. A batch whose files cannot be read is
+    left out with the reason, and a decision that cannot be read leaves G to
+    `ltr.bundles`.
   - *Inlinks.* Each refresh cycle deletes the export, so a backfill rarely finds one
     from before its batch. `ltr.auto.features = "hist"` trains without them; "links"
     leaves out every batch without inlinks.

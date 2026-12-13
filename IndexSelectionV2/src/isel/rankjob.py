@@ -421,8 +421,9 @@ class Ports:
     pin: Callable[[str, dict[str, Any]], bool]
     # deadline -> the pull's report; see `crawlerdbtext.run_pull`
     pull: Callable[[datetime], dict[str, Any]]
-    # (physical index, keywords, batch creation) -> their candidates; see `ltr.collect`
-    collect: Callable[[str, Sequence[str], datetime], Rows]
+    # (physical index, keywords, batch creation, wait for the inlinks) -> their
+    # candidates; see `ltr.collect`
+    collect: Callable[[str, Sequence[str], datetime, bool], Rows]
     # (ltr bundle, candidates) -> top k per keyword, facts; see `ltr.rerank`
     rerank: Callable[[str, Rows], tuple[dict[str, list[str]], dict[str, Any]]]
     # golden day -> the decision `ltrtrain.train_next` wrote for it
@@ -1135,21 +1136,32 @@ def ltr_decision_path(cfg: Config, golden_day: date) -> Path:
 
 
 def list_snapshot_at(cfg: Config, run: str | None) -> str | None:
-    """When the list of selection run `run` was cut: its model saw no later golden batch."""
+    """When the list of selection run `run` was cut: its model saw no later golden batch.
+
+    None if unknown, which leaves G's rows out of any training but never stops G.
+    """
     if run is None:
         return None
-    meta = read_json(cfg.work_dir / "full" / "selection" / f"run={run}" / "_MANIFEST.json")
+    path = cfg.work_dir / "full" / "selection" / f"run={run}" / "_MANIFEST.json"
+    try:
+        meta = read_json(path)
+    except (OSError, ValueError):
+        log.exception("%s cannot be read", path)
+        return None
     return (meta or {}).get("snapshot_at")
 
 
 def ltr_rows(cfg: Config, golden_day: date, ev: Evidence, ports: Ports, index: str,
-             formula: Mapping[str, list[str]], clock: Clock, *, dry: bool = False) -> Rows:
+             formula: Mapping[str, list[str]], clock: Clock, *, wait_for_links: bool,
+             dry: bool = False) -> Rows:
     """G's candidates on `index`, collected once and saved with where they came from.
 
     Saved rows of the same index and keywords are read again: a process that died after
     the collection does not collect again. The facts are the ones `ltrtrain.provenance`
     needs to learn from G later, taken now while they hold: the batch's creation, the
     build's start and the cut of the list it holds. The formula's top k goes with them.
+    Rows that cannot be saved only teach no later bundle: they still rank G, and
+    `meta["save_error"]` names the error.
     """
     from isel.ltr import read_rows, save_rows
 
@@ -1164,7 +1176,7 @@ def ltr_rows(cfg: Config, golden_day: date, ev: Evidence, ports: Ports, index: s
                 return saved
     assert ev.batch is not None, "a batch is ranked only with its rows"
     build = next((b for b in ev.builds if b.index == index), None)
-    rows = ports.collect(index, sorted(formula), ev.batch.created_at)
+    rows = ports.collect(index, sorted(formula), ev.batch.created_at, wait_for_links)
     rows = replace(rows, meta={
         **rows.meta, "golden_day": golden_day.isoformat(), "batch_id": ev.batch.id,
         "batch_created_at": ev.batch.created_at.isoformat(),
@@ -1173,7 +1185,11 @@ def ltr_rows(cfg: Config, golden_day: date, ev: Evidence, ports: Ports, index: s
         "list_snapshot_at": list_snapshot_at(cfg, build and build.prior_run),
         "collected_at": clock().isoformat(), "formula": dict(formula)})
     if not dry:
-        save_rows(path, rows)
+        try:
+            save_rows(path, rows)
+        except Exception as exc:
+            log.exception("%s cannot be saved; G is ranked without them", path)
+            rows = replace(rows, meta={**rows.meta, "save_error": type(exc).__name__})
     return rows
 
 
@@ -1210,8 +1226,11 @@ def make_tops(cfg: Config, golden_day: date, ev: Evidence, ports: Ports, index: 
 
     The bundles are the one `isel ltr-train` adopted for G (`auto_bundle`), then
     `ltr.bundles`; all of them score the candidates collected once (`ltr_rows`), which
-    counts as part of the first bundle's re-ranking. A bundle ranks the whole batch or
-    none of it. An error of the formula raises, as
+    counts as part of the first bundle's re-ranking. Their inlinks are optional: an
+    export that cannot be read fails only the bundles with link features, and a refresh
+    step that holds the work lock defers G like an outage until `ltr.give_up_h`. A
+    decision that cannot be read leaves G to `ltr.bundles`. A bundle ranks the whole
+    batch or none of it. An error of the formula raises, as
     without the re-ranking. An outage during a bundle raises too, so the tick defers,
     until `ltr.give_up_h` after G's guard window; then, like any other error, it passes to
     the next bundle and at last to the formula alone. The draft keeps the formula's
@@ -1234,7 +1253,13 @@ def make_tops(cfg: Config, golden_day: date, ev: Evidence, ports: Ports, index: 
     failed: dict[str, str] = {}
     give_up = measure_from(golden_day, cfg) + timedelta(hours=cfg.ltr.give_up_h)
     official, ranked, facts = FORMULA, draft.ranked, {}
-    auto, note = auto_bundle(cfg, golden_day, ev.batch)
+    try:
+        auto, note = auto_bundle(cfg, golden_day, ev.batch)
+    except Exception as exc:
+        # A decision is optional like any bundle: one that cannot be read leaves G to
+        # ltr.bundles.
+        log.exception("the ltr decision of %s cannot be used", golden_day)
+        auto, note = None, {"refused": f"the decision cannot be used: {_reason(exc)}"}
     rows = None
     for bundle in [*([auto] if auto else []), *cfg.ltr.bundles]:
         died = draft.unfinished.get(bundle, 0)
@@ -1244,8 +1269,10 @@ def make_tops(cfg: Config, golden_day: date, ev: Evidence, ports: Ports, index: 
         save(replace(draft, unfinished={**draft.unfinished, bundle: died + 1}))
         try:
             if rows is None:
+                # Past give_up the inlinks are left out, so bundles without them still rank.
+                wait = not dry and utc(clock()) < give_up
                 rows = ltr_rows(cfg, golden_day, ev, ports, index, draft.ranked[FORMULA],
-                                clock, dry=dry).only(keywords)
+                                clock, wait_for_links=wait, dry=dry).only(keywords)
             top, facts = ports.rerank(bundle, rows)
             if set(top) != set(keywords):
                 raise RankError(f"{bundle} ranked {len(top)} of {len(keywords)} keywords")
@@ -1261,8 +1288,10 @@ def make_tops(cfg: Config, golden_day: date, ev: Evidence, ports: Ports, index: 
         ranked = {**draft.ranked, bundle: top}
         official = bundle if cfg.ltr.mode == "on" else FORMULA
         break
+    unsaved = None if rows is None else rows.meta.get("save_error")
     tops = Tops(index, ranked, official, facts={
-        "official": official, "failed": failed, **({"auto": note} if note else {}), **facts})
+        "official": official, "failed": failed, **({"auto": note} if note else {}),
+        **({"rows_unsaved": unsaved} if unsaved else {}), **facts})
     save(tops)
     return tops
 
@@ -1576,7 +1605,7 @@ def dry_run(cfg: Config, ports: Ports, clock: Clock = utcnow,
     }
     nxt = scheduled_record(cfg, now) if golden_day is None else record
     if nxt.golden_day != g:
-        # Once G is final a scheduled tick pre-pulls for the next G (`_prepull_step`).
+        # Once G is final a scheduled tick trains or pre-pulls for the next G (`_early_step`).
         text_run, text_complete = pulled(cfg)
         pre = Evidence(None, (), {}, ev.live, (), text_run=text_run,
                        text_complete=text_complete)
@@ -1755,11 +1784,13 @@ def real_ports(cfg: Config) -> Iterator[Ports]:
     from isel.crawlerdbtext import run_pull
 
     # Imported at their use: a tick opens the ports outside its error handling.
-    def collect(index: str, keywords: Sequence[str], created_at: datetime) -> Rows:
+    def collect(index: str, keywords: Sequence[str], created_at: datetime,
+                wait_for_links: bool) -> Rows:
         from isel import ltr
 
         recipe = ltr.load_bundle(cfg.work_dir / ltr.LTR_DIR, cfg.ltr.bundles[0]).recipe
-        return ltr.collect(cfg, client, recipe, index, keywords, created_at)
+        return ltr.collect(cfg, client, recipe, index, keywords, created_at,
+                           wait_for_links=wait_for_links)
 
     def rerank(bundle: str, rows: Rows) -> tuple[dict[str, list[str]], dict[str, Any]]:
         from isel import ltr

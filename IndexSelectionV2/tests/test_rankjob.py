@@ -5,6 +5,7 @@ import urllib.error
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
+import duckdb
 import psycopg
 import pyarrow.parquet as pq
 import pytest
@@ -84,6 +85,7 @@ LTR_RANKED = {("head", "total"): 3, ("head", "a"): 1, ("head", "b"): 2,
               ("random", "total"): 0, ("random", "a"): 0, ("random", "b"): 0}
 LINKS, HIST = "20261112-0123456789ab", "20261112-ba9876543210"
 AUTO = "20261116-00000000aaaa"       # the bundle `isel ltr-train` adopts for G
+EXPORT_AT = "2026-11-14T02:20:00+00:00"    # G's refresh cycle: before batch 22
 RECIPE = ltr.Recipe(fields=("title^2", "body"), minimum_should_match="2<75%",
                     pools=(ltr.Pool(0.3, 4500),), pool_k=200, host_cap=3, score_digits=4,
                     title_chars=300, lang_top=20, history_batch=21, ngrams=(2, 4),
@@ -194,6 +196,7 @@ class World:
         self.rerank_errors = {}    # bundle -> the error it raises
         self.on_rerank = None
         self.collects = []         # (index, keywords, batch creation) of each collection
+        self.links_error = None    # what reading the export raises
         self.trains = []           # the golden day of each training
         self.train_error = None
         self.decision = {"adopted": False, "why": "1 usable batches"}
@@ -245,10 +248,16 @@ class World:
                                                              holder),
                      pull=pull, collect=self.collect, rerank=self.rerank, train=self.train)
 
-    def collect(self, index, keywords, created_at):
+    def collect(self, index, keywords, created_at, wait_for_links):
+        # The real collection: `world` stubs only its searches and the export it reads.
         self.collects.append((index, list(keywords), created_at))
-        return ltr.Rows(RECIPE, index, {kw: [kw] for kw in keywords},
-                        {kw: [] for kw in keywords}, None, {"export_started_at": None})
+        return ltr.collect(self.cfg, self.client, RECIPE, index, keywords, created_at,
+                           wait_for_links=wait_for_links)
+
+    def read_links(self, cfg, urls):
+        if self.links_error is not None:
+            raise self.links_error
+        return {}, EXPORT_AT
 
     def rerank(self, bundle, rows):
         self.reranks.append(bundle)
@@ -256,6 +265,9 @@ class World:
             self.on_rerank()
         if bundle in self.rerank_errors:
             raise self.rerank_errors[bundle]
+        if bundle == LINKS and rows.links is None:     # as `ltr.matrix` refuses it
+            raise ltr.LtrError(f"the candidates on {rows.index} have no inlinks: "
+                               f"{rows.meta['links_missing']}")
         return {kw: [_doc_id(u) for u in LTR_TOP[kw]] for kw in rows.tokens}, {"candidates": 9}
 
     def train(self, golden_day):
@@ -293,10 +305,13 @@ def _unmeasured(world):
 
 
 @pytest.fixture
-def world(base_cfg, tmp_path, stub):
+def world(base_cfg, tmp_path, stub, monkeypatch):
     cfg = replace(base_cfg, "run", work_dir=str(tmp_path))
     cfg = replace(cfg, "text_index", url=stub.url)
-    return World(cfg, stub)
+    w = World(cfg, stub)
+    monkeypatch.setattr(ltr, "candidates", lambda client, t, recipe, index, kw: ([kw], []))
+    monkeypatch.setattr(ltr, "read_links", lambda cfg, urls: w.read_links(cfg, urls))
+    return w
 
 
 def test_g_is_picked_from_its_pull_start_on(base_cfg):
@@ -1379,7 +1394,7 @@ def _no_answer():
     return error
 
 
-@pytest.mark.parametrize("outage", [_no_answer(), LockBusy("a refresh step"),
+@pytest.mark.parametrize("outage", [_no_answer(),
                                     textindex.TextIndexError("msearch: rejected", 429)])
 def test_an_outage_of_the_re_ranking_defers_g_until_give_up(ltr_world, outage):
     w = ltr_world
@@ -1394,11 +1409,55 @@ def test_an_outage_of_the_re_ranking_defers_g_until_give_up(ltr_world, outage):
     assert w.record().status is Status.DONE and w.record().ltr["official"] == HIST
 
 
+def test_a_refresh_step_on_the_export_defers_g_then_leaves_the_inlinks_out(ltr_world):
+    w = ltr_world
+    w.links_error = LockBusy("a refresh step")
+    for n in range(w.cfg.rank.max_attempts + 1):
+        out = w.tick(MEASURE + timedelta(minutes=10 * n))
+        assert out["decision"] == "idle" and out["why"].startswith("deferred")
+    assert (w.record().status, w.record().attempts, w.reranks) == (Status.PENDING, 0, [])
+    # Past give_up the candidates go without inlinks: only the bundle that needs them fails.
+    w.tick(MEASURE + timedelta(hours=w.cfg.ltr.give_up_h))
+    record = w.record()
+    assert (record.status, record.attempts) == (Status.DONE, 0)
+    assert record.ltr["official"] == HIST and w.ranked() == LTR_RANKED
+    assert "a refresh step held the work lock" in record.ltr["failed"][LINKS]
+
+
+@pytest.mark.parametrize(("error", "why"), [
+    (duckdb.IOException("No files found that match the pattern"), "IOException"),
+    (OSError(5, "Input/output error"), "OSError")])
+def test_an_export_that_cannot_be_read_fails_only_the_bundles_that_need_it(ltr_world, error,
+                                                                          why):
+    w = ltr_world
+    w.links_error = error
+    w.tick(MEASURE)
+    record = w.record()
+    assert (record.status, record.attempts) == (Status.DONE, 0)
+    assert record.ltr["official"] == HIST and w.reranks == [LINKS, HIST]
+    assert f"the export cannot be read ({why})" in record.ltr["failed"][LINKS]
+    assert ltr.read_rows(rankjob.ltr_rows_path(w.cfg, G)).links is None
+
+
+def test_rows_that_cannot_be_saved_still_rank_g(ltr_world, monkeypatch):
+    w = ltr_world
+
+    def save_rows(path, rows):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(ltr, "save_rows", save_rows)
+    w.tick(MEASURE)
+    record = w.record()
+    assert record.status is Status.DONE and record.ltr["official"] == LINKS
+    assert record.ltr["rows_unsaved"] == "OSError" and w.ranked() == LTR_RANKED
+    assert not rankjob.ltr_rows_path(w.cfg, G).exists()
+
+
 def test_an_outage_that_ends_leaves_g_on_the_best_bundle(ltr_world):
     w = ltr_world
-    w.rerank_errors = {LINKS: LockBusy("a refresh step")}
+    w.links_error = LockBusy("a refresh step")
     w.tick(MEASURE)
-    w.rerank_errors = {}
+    w.links_error = None
     w.tick(MEASURE + timedelta(minutes=10))
     assert w.record().ltr["official"] == LINKS and w.ranked() == LTR_RANKED
 
@@ -1469,7 +1528,7 @@ def test_a_bundle_that_kills_the_process_is_passed_over(ltr_world):
         with pytest.raises(KeyboardInterrupt):
             w.tick(MEASURE + timedelta(minutes=10 * n))
         # An outage in between ends a re-ranking, so it is not counted as a death.
-        w.on_rerank, w.rerank_errors = None, {LINKS: LockBusy("a refresh step")}
+        w.on_rerank, w.rerank_errors = None, {LINKS: _no_answer()}
         if n + 1 < w.cfg.rank.max_attempts:
             w.tick(MEASURE + timedelta(minutes=10 * n + 5))
         assert rankjob.read_tops(w.cfg, G).unfinished == {LINKS: n + 1}
@@ -1568,10 +1627,10 @@ def test_a_keyword_back_after_a_bundle_ranked_without_it_is_ranked_again(ltr_wor
     saved = w.metric.coverage
     w.metric.coverage = {t: {d: r for d, r in rows.items() if d < G}
                          for t, rows in saved.items()}
-    w.rerank_errors = {LINKS: LockBusy("a refresh step")}
+    w.links_error = LockBusy("a refresh step")
     w.tick(MEASURE)
     assert set(rankjob.read_tops(w.cfg, G).ranked[rankjob.FORMULA]) == set(TOP)
-    w.rerank_errors = {}
+    w.links_error = None
     w.metric.rows[22] = [r for r in ROWS if r.keyword != "gamma"]
     w.tick(MEASURE + timedelta(minutes=10))
     assert set(rankjob.read_tops(w.cfg, G).ranked[LINKS]) == {"alpha", "beta"}
@@ -1608,11 +1667,27 @@ def test_the_re_ranking_saves_g_s_candidates_once_with_where_they_came_from(ltr_
 
 def test_saved_candidates_are_not_collected_again(ltr_world):
     w = ltr_world
-    w.rerank_errors = {LINKS: LockBusy("a refresh step")}
-    w.tick(MEASURE)
-    w.rerank_errors = {}
+
+    def killed():
+        w.on_rerank = None
+        raise KeyboardInterrupt          # the process dies after the collection
+
+    w.on_rerank = killed
+    with pytest.raises(KeyboardInterrupt):
+        w.tick(MEASURE)
     w.tick(MEASURE + timedelta(minutes=10))
     assert w.record().ltr["official"] == LINKS and len(w.collects) == 1
+
+
+def test_an_unreadable_list_manifest_still_ranks_g(ltr_world):
+    w = ltr_world
+    path = w.cfg.work_dir / "full" / "selection" / f"run={LIVE.label}" / "_MANIFEST.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("{not json")
+    w.tick(MEASURE)
+    assert w.record().status is Status.DONE and w.record().ltr["official"] == LINKS
+    # The rows only teach no later bundle: `provenance` leaves them out.
+    assert ltr.read_rows(rankjob.ltr_rows_path(w.cfg, G)).meta["list_snapshot_at"] is None
 
 
 def test_a_dry_run_saves_no_candidates(ltr_world):
@@ -1649,6 +1724,22 @@ def test_an_adopted_bundle_that_could_know_g_is_passed_over(ltr_world, decision,
     record = w.record()
     assert w.reranks == [LINKS] and record.ltr["official"] == LINKS
     assert refused in record.ltr["auto"]["refused"]
+
+
+@pytest.mark.parametrize("damage", ["no trained_at", "not json"])
+def test_a_decision_that_cannot_be_used_leaves_g_to_the_config_s_bundles(ltr_world, damage):
+    w = ltr_world
+    _auto(w, trained_on=[21])
+    path = rankjob.ltr_decision_path(w.cfg, G)
+    if damage == "not json":
+        path.write_text('{"adopted": tr')
+    else:
+        path.write_text(path.read_text().replace('"trained_at"', '"trained"'))
+    w.tick(MEASURE)
+    record = w.record()
+    assert (record.status, record.attempts) == (Status.DONE, 0)
+    assert w.reranks == [LINKS] and record.ltr["official"] == LINKS
+    assert record.ltr["auto"]["refused"].startswith("the decision cannot be used")
 
 
 def test_without_an_adopted_bundle_g_uses_the_config_s(ltr_world):
@@ -1725,7 +1816,7 @@ def test_dry_run_reports_both_rankings_and_saves_nothing(ltr_world):
 
 def test_dry_run_does_not_wait_for_an_outage(ltr_world):
     w = ltr_world
-    w.rerank_errors = {LINKS: LockBusy("a refresh step")}
+    w.links_error = LockBusy("a refresh step")
     out = dry_run(w.cfg, w.ports(Clock(MEASURE)), Clock(MEASURE))
     assert out["would"] in ("pin", "rankbatch") and out["ltr"]["official"] == HIST
-    assert out["ltr"]["failed"] == {LINKS: "LockBusy: a refresh step"}
+    assert "a refresh step held the work lock" in out["ltr"]["failed"][LINKS]

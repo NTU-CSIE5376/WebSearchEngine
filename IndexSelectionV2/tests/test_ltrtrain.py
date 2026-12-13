@@ -10,7 +10,7 @@ from conftest import replace, small_cfg
 from test_ltr import RECIPE, _model
 
 from isel import ltr, ltrtrain, rankjob
-from isel.golden import golden_path, golden_table
+from isel.golden import golden_path, golden_table, read_golden
 from isel.io import atomic_write_json, read_json, write_parquet_atomic
 from isel.rankjob import Batch, GoldenRow, IndexBuild, RankRecord, Snapshot, Status
 from isel.urlnorm import canonicalize, md5_number_lower
@@ -182,6 +182,35 @@ def test_the_gate(folds, placebo, why):
     assert out is None if why is None else why in out
 
 
+def test_the_drift_reference_is_every_candidate_like_the_ones_ranked(cfg):
+    _world(cfg)
+    day = date(2026, 11, 1)
+    gold = {r.keyword: r.url for r in Snapshot.from_json(
+        read_json(rankjob.snapshot_path(cfg, day))["snapshot"]).rows}
+    rows = ltr.read_rows(rankjob.ltr_rows_path(cfg, day))
+    # Half its keywords lose the golden page: training skips them, ranking would not.
+    cands = {kw: [c for c in found if c.url != gold[kw]] if n % 2 else found
+             for n, (kw, found) in enumerate(rows.cands.items())}
+    ltr.save_rows(rankjob.ltr_rows_path(cfg, day), dataclasses.replace(rows, cands=cands))
+    decision = ltrtrain.train_next(cfg, NEXT)
+    assert decision["adopted"]
+    bundle = ltr.load_bundle(cfg.work_dir / ltr.LTR_DIR, decision["bundle"])
+    features = ltrtrain.FEATURE_SETS["hist"]
+    x = np.vstack([ltrtrain.labeled(cfg, d, RECIPE, features, read_golden(cfg.work_dir)).x
+                   for d in DAYS])
+    assert len(x) == 3 * KEYWORDS * PAGES - KEYWORDS // 2
+    np.testing.assert_allclose(bundle.mean, x.mean(axis=0, dtype=np.float64), rtol=1e-6)
+
+
+def test_rows_that_cannot_be_read_leave_out_their_batch_only(cfg):
+    _world(cfg)
+    rankjob.ltr_rows_path(cfg, date(2026, 11, 16)).write_bytes(b"not parquet")
+    (cfg.work_dir / rankjob.LTR_ROWS_DIR / "notes.parquet").write_bytes(b"")
+    decision = ltrtrain.train_next(cfg, NEXT)
+    assert [b["used"] for b in decision["batches"]] == [True, False, True]
+    assert decision["batches"][1]["why"] == "its files cannot be read (ArrowInvalid)"
+
+
 def test_a_batch_that_two_golden_days_measured_counts_once(cfg):
     _world(cfg)
     _batch(cfg, date(2026, 12, 1))
@@ -204,7 +233,10 @@ def test_an_error_is_written_as_a_decision(cfg):
     _world(cfg)
     golden_path(cfg.work_dir).unlink()
     decision = ltrtrain.train_next(cfg, NEXT)
-    assert not decision["adopted"] and decision["why"].startswith("the training failed")
+    assert not decision["adopted"]
+    # `why` goes into the alert: the class only. The message stays in the file.
+    assert decision["why"] == "the training failed: FileNotFoundError"
+    assert decision["error"].startswith("FileNotFoundError: ")
     assert rankjob.ltr_decision_path(cfg, NEXT).exists()
 
 
@@ -222,7 +254,7 @@ def _backfill_ports(cfg, day, index_started_at):
     return SimpleNamespace(
         metric=SimpleNamespace(batch_before=lambda until: batch),
         builds=lambda: [IndexBuild(_index(day), "run-1", index_started_at)],
-        search=search, collect=lambda index, keywords, created: collected), searches
+        search=search, collect=lambda index, keywords, created, wait: collected), searches
 
 
 def test_backfill_saves_rows_that_cannot_hold_their_batch_s_answers(cfg):
