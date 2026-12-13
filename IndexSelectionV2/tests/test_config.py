@@ -91,6 +91,13 @@ def test_base_config_loads(base_cfg):
     ("[rank]\nteams = { a = [0, 128], b = [128, 255] }\n", "must not overlap"),
     ("[rank]\nteams = { a = [0, 256] }\n", "shard ranges"),
     ("[rank.session]\nstatement_timeout = '1000s'\n", "rank.session.statement_timeout"),
+    ("[ltr]\nmode = 'live'\n", r"ltr\.mode must be one of"),
+    ("[ltr]\nmode = 'on'\n", r"ltr\.bundles must not be empty unless"),
+    ("[ltr]\nbundles = ['../models/x']\n", r"ltr\.bundles must be distinct names"),
+    ("[ltr]\nbundles = ['20261213-0123456789ab', '20261213-0123456789ab']\n", "distinct names"),
+    ("[ltr]\ngive_up_h = -1.0\n", r"ltr\.give_up_h must be >= 0"),
+    ("[ltr]\nmax_drift = 0.0\n", r"ltr\.max_drift must be > 0"),
+    ("[ltr]\nnum_threads = 0\n", r"ltr\.num_threads must be > 0"),
     ("[delta]\nday_offset = 0\n", r"delta\.day_offset must be >= 1"),
     ("[delta]\nscan_start = '14:30'\n", "scan_start must come before"),
     # The rank job pulls the live list's crawlerdb text from 15:00 on G-1.

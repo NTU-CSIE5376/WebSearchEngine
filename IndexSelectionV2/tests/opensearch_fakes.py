@@ -8,7 +8,9 @@ shards (`merge_failed`), and set the ids a search for a given text returns (`hit
 They can also apply a request and drop its reply (`drop`), refuse a request with HTTP
 500 without applying it (`fail`), hold the retention leases back (`lease_lag`), set the
 node's disk (`fs`), fail shards of a search (`failed_shards`), and keep the merge task
-running for some polls (`merge_polls`).
+running for some polls (`merge_polls`). A search of one field for given ids returns the
+ids with a BM25 in `field_scores`, and `pool_hits` gives one prior boost its own ids.
+`msearch_status` sets the statuses of the next `_msearch` items.
 """
 
 from __future__ import annotations
@@ -18,6 +20,12 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
+
+
+def _prior_boost(body: dict) -> float:
+    prior = body.get("rescore", {}).get("query", {}).get("rescore_query", {})
+    first = prior.get("bool", {}).get("should", [prior])[0]
+    return first.get("rank_feature", {}).get("boost", 0.0)
 
 
 class OpenSearchStub:
@@ -33,6 +41,9 @@ class OpenSearchStub:
         self.merge_failed = 0                     # shards the force merge task fails on
         self.hits: dict[str, list[str]] = {}      # query text -> ids, best first
         self.scores: dict[str, float] = {}        # id -> score; else falling with position
+        self.pool_hits: dict[tuple[str, float], list[str]] = {}    # (text, prior boost) -> ids
+        self.field_scores: dict[tuple[str, str], dict[str, float]] = {}  # (field, text) -> id -> score
+        self.msearch_status: list[list[int]] = []
         self.drop: list[str] = []                 # path parts: apply, then close unanswered
         self.fail: list[str] = []                 # path parts: answer 500, apply nothing
         self.lease_lag = 0
@@ -82,18 +93,39 @@ class OpenSearchStub:
         query = body["query"]
         if "ids" in query:
             ids = [i for i in query["ids"]["values"] if i in docs]
+        elif "bool" in query:
+            (field, text), = query["bool"]["must"][0]["match"].items()
+            wanted = query["bool"]["filter"][0]["ids"]["values"]
+            found = self.field_scores.get((field, text), {})
+            return 200, {"took": 1, "hits": {"hits": [{"_id": i, "_score": found[i]}
+                                                      for i in wanted if i in found]}}
         else:
             text = next(iter(query.values()))["query"]
-            ids = [i for i in self.hits.get(text, []) if i in docs]
+            hits = self.pool_hits.get((text, _prior_boost(body)), self.hits.get(text, []))
+            ids = [i for i in hits if i in docs]
         hits = [{"_id": i, "_score": self.scores.get(i, float(len(ids) - pos)),
                  **({"_source": {k: docs[i].get(k) for k in body["_source"]}}
                     if body.get("_source") else {})}
                 for pos, i in enumerate(ids[:body["size"]])]
         return 200, {"took": 1, "hits": {"hits": hits}}
 
+    def _msearch(self, target: str, lines: list[dict]) -> tuple[int, dict]:
+        forced = self.msearch_status.pop(0) if self.msearch_status else []
+        out = []
+        for n, (head, body) in enumerate(zip(lines[::2], lines[1::2], strict=True)):
+            assert head == {"allow_partial_search_results": False}
+            status, reply = self._search(target, body, "allow_partial_search_results=false")
+            if n < len(forced) and forced[n] != 200:
+                status, reply = forced[n], {"error": "forced"}
+            out.append({**reply, "status": status})
+        return 200, {"took": 1, "responses": out}
+
     def _route(self, method: str, path: str, query: str, raw: bytes) -> tuple[int, object]:
         parts = [unquote(p) for p in path.strip("/").split("/")]
-        body = json.loads(raw) if raw and not path.endswith("_bulk") else None
+        if path.endswith("_msearch"):
+            body = [json.loads(line) for line in raw.splitlines()]
+        else:
+            body = json.loads(raw) if raw and not path.endswith("_bulk") else None
         self.requests.append((method, path + (f"?{query}" if query else ""), body))
         name = parts[0]
         if method == "PUT" and len(parts) == 1:
@@ -133,6 +165,10 @@ class OpenSearchStub:
             return self._bulk(name, raw)
         if op == "_search":
             return self._search(name, body, query)
+        if op == "_msearch":
+            return self._msearch(name, body)
+        if op == "_analyze":
+            return 200, {"tokens": [{"token": w} for w in body["text"].lower().split()]}
         if op == "_mapping":
             return 200, {i: {"mappings": self.indices[i]["body"]["mappings"]}
                          for i in self.aliases.get(name, {name})}

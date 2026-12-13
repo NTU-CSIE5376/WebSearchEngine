@@ -25,6 +25,7 @@ from isel.textindex import (
     cap_hosts,
     evaluate_golden,
     latest_docs,
+    msearch,
     pin,
     pins,
     query_body,
@@ -790,3 +791,41 @@ def test_a_failed_shard_fails_the_eval(cfg, stub, tmp_path):
     stub.failed_shards = 1
     with pytest.raises(TextIndexError, match="HTTP 503"):
         evaluate_golden(cfg, _client(stub), 20)
+
+
+# ---------------------------------------------------------------- msearch
+
+
+def _two_searches(stub, retries=2):
+    stub.indices["i"] = {"docs": {"1": {}, "2": {}}, "body": {}, "settings": {}}
+    stub.hits = {"one": ["1"], "two": ["2"]}
+    slept = []
+    client = OpenSearch(stub.url, 5.0, retries, 1.0, sleep=slept.append)
+    bodies = [{"query": {"match": {"query": text}}, "size": 5} for text in ("one", "two")]
+    return client, bodies, slept
+
+
+def test_msearch_sends_only_the_rejected_searches_again(stub):
+    client, bodies, slept = _two_searches(stub)
+    stub.msearch_status = [[200, 429], [503]]
+    hits = msearch(client, "i", bodies)
+    assert [[h["_id"] for h in found] for found in hits] == [["1"], ["2"]]
+    sent = [len(body) // 2 for _, path, body in stub.requests if path.endswith("_msearch")]
+    assert sent == [2, 1, 1] and slept == [1.0, 2.0]
+
+
+@pytest.mark.parametrize(("statuses", "status"), [([[200, 400]], 400), ([[429], [429]], 429)])
+def test_msearch_raises_the_status_of_a_search_that_stays_failed(stub, statuses, status):
+    client, bodies, _ = _two_searches(stub, retries=1)
+    stub.msearch_status = statuses
+    with pytest.raises(TextIndexError, match="msearch on i: forced") as err:
+        msearch(client, "i", bodies)
+    assert err.value.status == status
+
+
+def test_msearch_fails_a_search_with_a_failed_shard(stub):
+    client, bodies, _ = _two_searches(stub, retries=0)
+    stub.failed_shards = 1
+    with pytest.raises(TextIndexError) as err:
+        msearch(client, "i", bodies)
+    assert err.value.status == 503

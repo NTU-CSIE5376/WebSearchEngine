@@ -323,6 +323,17 @@ class TextIndexCfg:
 
 
 @dataclass(frozen=True)
+class LtrCfg:
+    """The learned re-ranking in `isel rank` (`isel.ltr`)."""
+
+    mode: str                    # LTR_MODES: which ranking G's rank rate is written from
+    bundles: list[str]
+    give_up_h: float
+    max_drift: float
+    num_threads: int
+
+
+@dataclass(frozen=True)
 class Config:
     run: RunCfg
     guard: GuardCfg
@@ -346,6 +357,7 @@ class Config:
     notify: NotifyCfg
     recrawl: RecrawlCfg
     text_index: TextIndexCfg
+    ltr: LtrCfg
 
     @property
     def work_dir(self) -> Path:
@@ -371,6 +383,8 @@ QUERY_TYPES = ("combined_fields", "most_fields", "best_fields")
 PRIOR_SCORE_MODES = ("total", "multiply")
 # off: the loop idles; dry_run: it writes a run under work/delta only; publish: it swaps.
 DELTA_MODES = ("off", "dry_run", "publish")
+LTR_MODES = ("off", "shadow", "on")
+LTR_BUNDLE_RE = re.compile(r"\d{8}-[0-9a-f]{12}")
 # OpenSearch index names are lowercase; the physical indices add "-<utc id>".
 INDEX_ALIAS_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
@@ -565,6 +579,7 @@ def _validate(cfg: Config) -> None:
     need(cfg.notify.timeout_s > 0, "notify.timeout_s must be > 0")
     _validate_recrawl(cfg, need)
     _validate_text_index(cfg, need)
+    _validate_ltr(cfg, need)
 
 
 def _validate_recrawl(cfg: Config, need: Any) -> None:
@@ -660,6 +675,18 @@ def _validate_text_index(cfg: Config, need: Any) -> None:
     need(0 < t.crawlerdb_text_statement_timeout_s <= cfg.guard.timeout_cap_s,
          "text_index.crawlerdb_text_statement_timeout_s must be > 0 and at most "
          "guard.timeout_cap_s")
+
+
+def _validate_ltr(cfg: Config, need: Any) -> None:
+    r = cfg.ltr
+    need(r.mode in LTR_MODES, f"ltr.mode must be one of {LTR_MODES}")
+    need(r.mode == "off" or bool(r.bundles), "ltr.bundles must not be empty unless ltr.mode is off")
+    need(all(LTR_BUNDLE_RE.fullmatch(b) for b in r.bundles)
+         and len(set(r.bundles)) == len(r.bundles),
+         "ltr.bundles must be distinct names like 20261213-0123456789ab")
+    need(r.give_up_h >= 0, "ltr.give_up_h must be >= 0")
+    need(r.max_drift > 0, "ltr.max_drift must be > 0")
+    need(r.num_threads > 0, "ltr.num_threads must be > 0")
 
 
 def _validate_full(cfg: Config, need: Any) -> None:

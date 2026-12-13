@@ -785,6 +785,36 @@ def search(client: OpenSearch, t: TextIndexCfg, text: str,
     return ids, float(reply["took"])
 
 
+def msearch(client: OpenSearch, index: str,
+            bodies: Sequence[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """The hits of each search in `bodies` on `index`, sent as one request.
+
+    `_msearch` answers 200 and reports an error per search. Searches the node rejected
+    (`RETRY_STATUS`) are sent again after a backoff, as `OpenSearch.call` does for a whole
+    request; any other error raises, a failed shard included.
+    """
+    head = json.dumps({"allow_partial_search_results": False})
+    hits: dict[int, list[dict[str, Any]]] = {}
+    left = list(range(len(bodies)))
+    for attempt in range(client.retries + 1):
+        payload = "".join(f"{head}\n{json.dumps(bodies[n])}\n" for n in left).encode()
+        reply = client.call("POST", f"/{index}/_msearch", ndjson=payload, resend=True)
+        rejected = []
+        for n, item in zip(left, reply["responses"], strict=True):
+            if "error" not in item:
+                hits[n] = item["hits"]["hits"]
+            elif item["status"] in RETRY_STATUS and attempt < client.retries:
+                rejected.append(n)
+            else:
+                raise TextIndexError(f"msearch on {index}: {str(item['error'])[:500]}",
+                                     item["status"])
+        if not rejected:
+            return [hits[n] for n in range(len(bodies))]
+        left = rejected
+        client.sleep(client.backoff_s * 2 ** attempt)
+    raise AssertionError("unreachable")
+
+
 def present_ids(client: OpenSearch, alias: str, ids: list[str], chunk: int) -> set[str]:
     """The ids among `ids` that the index holds."""
     out: set[str] = set()

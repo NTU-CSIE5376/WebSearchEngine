@@ -457,3 +457,20 @@ teams = { a = [0, 127], b = [128, 255] } # [first, last] shard of each team, as 
 statement_timeout = "120s"
 lock_timeout = "5s"
 idle_in_transaction_session_timeout = "60s"
+
+[ltr]                                    # `isel rank`: a learned re-ranking of the text
+                                         # index's best hits; docs/TEXT_INDEX.md
+mode = "off"                             # off | shadow | on: "on" writes G's rank rate from
+                                         # the first bundle that works and records the
+                                         # text_index ranking beside it, "shadow" the reverse.
+                                         # A G whose top k is saved keeps it whatever this says
+bundles = []                             # model directories under work/ltr, best first; if all
+                                         # of them fail, the whole batch keeps the text_index
+                                         # ranking. A name pins its files by hash
+give_up_h = 6.0                          # an outage or a busy lock defers G until this long
+                                         # after its guard window, then counts as a failure
+max_drift = 0.75                         # training sd that a feature's batch mean may move.
+                                         # A list with no recrawl yet moved one by 0.65 on
+                                         # Dec 8; an input read as zeros moved one by 0.99
+                                         # or more
+num_threads = 4                          # of a prediction; the rank service has 4 CPUs
