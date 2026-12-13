@@ -1188,14 +1188,19 @@ def test_without_ltr_g_leaves_no_trace_of_it(world):
     assert not rankjob.tops_path(world.cfg, G).exists()
 
 
-def test_a_bundle_that_fails_passes_the_whole_batch_to_the_next(ltr_world):
+@pytest.mark.parametrize(("error", "reason"), [
+    (RuntimeError("no finished export"), "RuntimeError: no finished export"),
+    # A bundle file the service cannot read is no outage: G does not wait for give_up_h.
+    (PermissionError(13, "Permission denied"), "PermissionError: [Errno 13] Permission denied"),
+])
+def test_a_bundle_that_fails_passes_the_whole_batch_to_the_next(ltr_world, error, reason):
     w = ltr_world
-    w.rerank_errors = {LINKS: RuntimeError("no finished export")}
+    w.rerank_errors = {LINKS: error}
     w.tick(MEASURE)
     record = w.record()
     assert w.reranks == [LINKS, HIST] and w.ranked() == LTR_RANKED
     assert record.ltr["official"] == HIST
-    assert record.ltr["failed"] == {LINKS: "RuntimeError: no finished export"}
+    assert record.ltr["failed"] == {LINKS: reason}
 
 
 def test_when_every_bundle_fails_the_whole_batch_keeps_the_formula(ltr_world):

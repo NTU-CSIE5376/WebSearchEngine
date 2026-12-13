@@ -300,7 +300,9 @@ same day.
     `sel_prior` (`prior_scale`). Change none of them while `ltr.mode` is not "off".
   - *Switching it on* (`config/december-2026.toml` for Dec 15):
     1. Copy each bundle directory of `ltr.bundles` into `work/ltr`, readable by the
-       service's user (1014:1015 on Host2).
+       service's user (1014:1015 on Host2). A bundle that is missing or unreadable when
+       G is ranked shows only in the record's `ltr.failed`. The Dec 15 bundles learned
+       from Dec 1 and Dec 8: never rank those two days again with them.
     2. Build the image and recreate only the rank service, before G-1's `rank.pull_start`
        (15:00). The config is baked into the image and read at start. Restarting it from
        then until the build ends stops the pull or the build; refresh need not restart,
@@ -309,7 +311,11 @@ same day.
        the bundles that failed and why (`failed`), and the formula's counts
        (`compared`). `rank --dry-run` re-ranks only a G with no snapshot yet, and
        metricdb answers it only outside the guard window.
-    4. To switch it off before G's write, set `mode = "off"` and recreate rank again.
+    4. To switch it off for G, set `mode = "off"` and recreate rank again. That is
+       enough before G's `measure_from`. Once `<G>.tops.parquet` names its official
+       scorer, the job keeps it whatever the config says: also delete that file, but
+       only while `<G>.snapshot.json` does not exist. A snapshot means the write began,
+       and it must keep its ranking.
 - **Snapshot.** Metric records no measurement id: a strategy rerun deletes a keyword's
   `metric_url` rows and inserts new ones (new ids, flags false, `shard_id` NULL), and a
   re-measure rewrites the flags in place. So before it ranks, the job needs:
