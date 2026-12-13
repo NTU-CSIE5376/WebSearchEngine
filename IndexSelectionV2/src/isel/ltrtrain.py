@@ -22,15 +22,22 @@ Its history features count only golden batches created before it (`ltr.history_b
 as the bundle that ranks G counts only the batches created before G. Rows collected when
 G was ranked meet all four by construction; `isel ltr-backfill` is held to them too.
 
+A batch must also be the one its record measured: the formula's top k saved with its
+rows must give exactly the ranked counts the job wrote or recorded for the formula. The
+training takes the `ltr.auto.max_batches` newest batches that pass, without inlinks. The
+newest of them, the gate's test batch, is left out if its feature means sit more than
+`ltr.max_drift` standard deviations off the others' candidates, the test its rows would
+face as the input of a bundle trained on them (`_newest_off`).
+
 The gate walks forward: each of the `ltr.auto.folds` newest batches is ranked by a model
 trained on the batches before it. A model is adopted only if, on the newest fold, its rank
 rate beats the formula's with a keyword-bootstrap 95 % interval above 0, the folds' mean
 gain is not negative, and a model trained on labels shuffled within each keyword does not
 beat the formula by the same test: if it did, the evaluation would be counting something
-other than the model. It must also gain at least `ltr.auto.min_gain_over_bundle` over the
-bundle G would use without it (`_baseline`), the first of `ltr.bundles` that never
-learned from the newest batch and can rank it. The settings are fixed in `ltr.auto`:
-nothing is tuned on a test batch.
+other than the model. If an earlier G adopted a bundle, the champion (`rankjob.champion`),
+the newest fold's model must not lose to it on the newest batch by more than
+`ltr.auto.max_loss` at the interval's lower end (`_baseline`). `ltr.bundles` take no part.
+The settings are fixed in `ltr.auto`: nothing is tuned on a test batch.
 """
 
 from __future__ import annotations
@@ -55,10 +62,12 @@ from isel.rankjob import (
     Evidence,
     GoldenRow,
     Ports,
+    RankRecord,
     Snapshot,
     Status,
     _midnight,
     _reason,
+    champion,
     count_ranks,
     ltr_decision_path,
     ltr_rows,
@@ -72,7 +81,9 @@ from isel.urlnorm import canonicalize, lookup_urls, md5_number_lower
 
 log = logging.getLogger(__name__)
 
-FEATURE_SETS = {"hist": (*ltr.TEXT_FEATURES, *ltr.HISTORY_FEATURES), "links": ltr.FEATURES}
+# No inlinks: a backfilled batch has no export older than it, and a bundle without them
+# ranks when the export cannot be read. The selection model's list rank holds them.
+FEATURES = (*ltr.TEXT_FEATURES, *ltr.HISTORY_FEATURES)
 
 
 class Unusable(Exception):
@@ -125,12 +136,29 @@ def _golden_rows(cfg: Config, snapshot: Snapshot) -> tuple[GoldenRow, ...]:
     return tuple(r for r in snapshot.rows if tags & set(r.tags))
 
 
-def labeled(cfg: Config, day: date, recipe: ltr.Recipe, features: Sequence[str],
-            golden_table: Any) -> Labeled:
+def _ranked_nums(cfg: Config, golden: Sequence[GoldenRow], tops: Mapping[str, list[str]]
+                 ) -> dict[str, dict[str, int]]:
+    tags = [t for t in cfg.golden.tags if any(t in r.tags for r in golden)]
+    ranking = count_ranks(golden, tops.__getitem__, tags, cfg.rank)
+    return {tag: {team: c.ranked_num for team, c in tc.teams.items()}
+            for tag, tc in ranking.tags.items()}
+
+
+def _formula_counts(record: RankRecord) -> dict[str, Any]:
+    """The per-tag counts the job wrote or recorded for G's formula top k."""
+    facts = record.ltr or {}
+    if facts.get("official", FORMULA) == FORMULA:
+        return record.tags
+    compared = facts.get("compared") or {}
+    return (compared.get("tags") or {}) if compared.get("scorer") == FORMULA else {}
+
+
+def labeled(cfg: Config, day: date, recipe: ltr.Recipe, golden_table: Any) -> Labeled:
     """A past G's training rows.
 
     Raises:
-        Unusable: If G is not done, lacks a file or cannot read one, or fails `provenance`.
+        Unusable: If G is not done, lacks a file or cannot read one, fails `provenance`,
+            or its formula top k does not give the counts of its record.
     """
     try:
         record = read_record(cfg, day)
@@ -145,8 +173,6 @@ def labeled(cfg: Config, day: date, recipe: ltr.Recipe, features: Sequence[str],
     if snapshot is None:
         raise Unusable("it has no snapshot")
     problems = provenance(rows, index, snapshot.batch_id, recipe)
-    if set(features) & set(ltr.LINK_FEATURES) and rows.links is None:
-        problems.append("its rows have no inlinks")
     golden = _golden_rows(cfg, snapshot)
     keywords = sorted({r.keyword for r in golden})
     formula = rows.meta.get("formula") or {}
@@ -154,18 +180,27 @@ def labeled(cfg: Config, day: date, recipe: ltr.Recipe, features: Sequence[str],
         problems.append("its rows or the formula's ranking miss keywords of the snapshot")
     if problems:
         raise Unusable("; ".join(problems))
+    formula = {kw: formula[kw] for kw in keywords}
+    got = _ranked_nums(cfg, golden, formula)
+    try:
+        want = {tag: {team: t["ranked_num"] for team, t in entry["teams"].items()}
+                for tag, entry in _formula_counts(record).items()}
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise Unusable(f"its record's counts cannot be read ({type(exc).__name__})") from exc
+    if got != want:
+        raise Unusable(f"the formula's top k in its rows ranks {got}, its record {want}")
     created = datetime.fromisoformat(rows.meta["batch_created_at"])
     history, last = ltr.history_before(golden_table, created)
     rows = rows.only(keywords)
-    x, pages = ltr.matrix(rows, recipe, ltr.History(recipe, history), features)
+    x, pages = ltr.matrix(rows, recipe, ltr.History(recipe, history), FEATURES)
     ids: dict[str, set[str]] = {}
     for r in golden:
         ids.setdefault(r.keyword, set()).update(
             str(md5_number_lower(u)) for u in lookup_urls(canonicalize(r.url)))
     y = np.array([i in ids[kw] for kw, found in zip(keywords, pages, strict=True)
                   for i, _ in found], np.float32)
-    return Labeled(day, snapshot.batch_id, created, x, y, pages, keywords,
-                   {kw: formula[kw] for kw in keywords}, golden, last)
+    return Labeled(day, snapshot.batch_id, created, x, y, pages, keywords, formula, golden,
+                   last)
 
 
 def _design(batches: Sequence[Labeled], label: Callable[[Labeled], np.ndarray]
@@ -258,39 +293,39 @@ def _fold(cfg: Config, train: Sequence[Labeled], test: Labeled, host_cap: int,
             "interval": c["interval"]}, model
 
 
-def _baseline(cfg: Config, test: Labeled, model: Mapping[str, list[str]]) -> dict[str, Any]:
-    """`test` ranked by the bundle G would use without the model, against the model.
+def _baseline(cfg: Config, golden_day: date, test: Labeled, model: Mapping[str, list[str]]
+              ) -> dict[str, Any]:
+    """`test` ranked by G's champion, what G would use without the model, against the model.
 
-    That is the first of `ltr.bundles` that may and can rank it. It may if its notes name
-    the batches it learned from, `test`'s is not one, and its history ends before `test`:
-    else the comparison would favour it. It can if `ltr.rerank` takes the rows: as on G,
-    any error passes to the next. Without one, `bundle` is None and the gate skips it.
+    Without a champion `bundle` is None and the gate skips the comparison. It is skipped
+    too, with `skipped` saying why, if the champion's notes do not name the batches it
+    learned from, `test`'s is one of them or its history does not end before `test`,
+    which would favour it, or if it cannot rank `test`: then it could not rank G either.
     Only `test`'s rows are read again, so the other batches' candidates are not kept.
     """
-    root = cfg.work_dir / ltr.LTR_DIR
+    out: dict[str, Any] = {"bundle": None, "test": test.day.isoformat()}
+    name, _ = champion(cfg, golden_day, None)
+    if name is None:
+        return out
     rows = ltr.read_rows(ltr_rows_path(cfg, test.day)).only(test.keywords)
-    skipped: dict[str, str] = {}
-    for name in cfg.ltr.bundles:
-        try:
-            bundle = ltr.load_bundle(root, name)
-            trained_on = bundle.notes.get("trained_on")
-            if not isinstance(trained_on, list):
-                raise ltr.LtrError("its notes do not name the batches it learned from")
-            if test.batch_id in trained_on or bundle.recipe.history_batch >= test.batch_id:
-                raise ltr.LtrError(f"it learned from batch {test.batch_id}")
-            tops, _ = ltr.rerank(cfg, name, rows)
-        except Exception as exc:
-            log.warning("%s is no baseline for %s: %s", name, test.day, exc)
-            skipped[name] = _reason(exc)
-            continue
-        c = _compare(cfg, test, tops, model)
-        return {"bundle": name, "test": test.day.isoformat(), "rates": c["base"],
-                "gain": c["gain"], "interval": c["interval"], "skipped": skipped}
-    return {"bundle": None, "test": test.day.isoformat(), "skipped": skipped}
+    try:
+        bundle = ltr.load_bundle(cfg.work_dir / ltr.LTR_DIR, name)
+        trained_on = bundle.notes.get("trained_on")
+        if not isinstance(trained_on, list):
+            raise ltr.LtrError("its notes do not name the batches it learned from")
+        if test.batch_id in trained_on or bundle.recipe.history_batch >= test.batch_id:
+            raise ltr.LtrError(f"it learned from batch {test.batch_id}")
+        tops, _ = ltr.rerank(cfg, name, rows)
+    except Exception as exc:
+        log.warning("champion %s is no baseline for %s: %s", name, test.day, exc)
+        return {**out, "skipped": {name: _reason(exc)}}
+    c = _compare(cfg, test, tops, model)
+    return {**out, "bundle": name, "rates": c["base"], "gain": c["gain"],
+            "interval": c["interval"]}
 
 
-def gate(folds: Sequence[dict[str, Any]], placebo: dict[str, Any], baseline: dict[str, Any],
-         min_gain: float) -> str | None:
+def gate(folds: Sequence[dict[str, Any]], placebo: dict[str, Any], held: dict[str, Any],
+         max_loss: float) -> str | None:
     """Why the model may not be adopted; None if it may."""
     newest = folds[-1]
     if not newest["interval"][0] > 0:
@@ -302,10 +337,31 @@ def gate(folds: Sequence[dict[str, Any]], placebo: dict[str, Any], baseline: dic
     if placebo["interval"][0] > 0:
         return (f"a model of shuffled labels beats the formula on {placebo['test']}, 95 % "
                 f"interval {placebo['interval']}: the evaluation is not sound")
-    if baseline.get("bundle") is not None and baseline["gain"] < min_gain:
-        return (f"on {baseline['test']} it gains {baseline['gain']} over {baseline['bundle']}, "
-                f"which G would use without it: less than ltr.auto.min_gain_over_bundle "
-                f"{min_gain}")
+    if held["bundle"] is not None and held["interval"][0] < -max_loss:
+        return (f"on {held['test']} it gains {held['gain']} over the champion "
+                f"{held['bundle']}, 95 % interval {held['interval']}: its lower end "
+                f"is below -ltr.auto.max_loss {max_loss}")
+    return None
+
+
+def _newest_off(cfg: Config, batches: Sequence[Labeled]) -> str | None:
+    """Why the newest batch's feature means sit off the other batches'; None if they do not.
+
+    The reference is every candidate of the others, as a bundle's is every candidate it
+    learned from (`ltr.check_drift`, `ltr.max_drift`), so the slow drift of the history
+    features from batch to batch stays inside it. Only the newest is tested: the gate
+    measures every model on it, and the bundle that ranks G learns from it last.
+    """
+    if len(batches) < 2:
+        return None
+    x = np.vstack([b.x for b in batches[:-1]])
+    try:
+        # float64 like `ltr.save_bundle`: float32 gives a constant feature an sd of 6e-8.
+        ltr.check_drift(FEATURES, x.mean(axis=0, dtype=np.float64),
+                        x.std(axis=0, dtype=np.float64),
+                        batches[-1].x.mean(axis=0, dtype=np.float64), cfg.ltr.max_drift)
+    except ltr.LtrError as exc:
+        return f"its rows are off the older batches': {exc}"
     return None
 
 
@@ -313,12 +369,13 @@ def _train(cfg: Config, golden_day: date) -> dict[str, Any]:
     a = cfg.ltr.auto
     root = cfg.work_dir / ltr.LTR_DIR
     recipe = ltr.candidate_recipe(cfg)
-    features = FEATURE_SETS[a.features]
     golden_table = read_golden(cfg.work_dir)
     batches: list[Labeled] = []
     seen: list[dict[str, Any]] = []
-    first_of: dict[int, date] = {}
-    for path in sorted((cfg.work_dir / LTR_ROWS_DIR).glob("*.parquet")):
+    older: list[str] = []
+    newer_of: dict[int, date] = {}
+    # Newest first: the window holds the newest batches that pass, and older rows stay unread.
+    for path in sorted((cfg.work_dir / LTR_ROWS_DIR).glob("*.parquet"), reverse=True):
         try:
             day = date.fromisoformat(path.stem)
         except ValueError:
@@ -326,22 +383,28 @@ def _train(cfg: Config, golden_day: date) -> dict[str, Any]:
             continue
         if day >= golden_day:
             continue
-        try:
-            b = labeled(cfg, day, recipe, features, golden_table)
-            if b.batch_id in first_of:
-                raise Unusable(f"batch {b.batch_id} is {first_of[b.batch_id]}'s too")
-        except Unusable as exc:
-            seen.append({"golden_day": day.isoformat(), "used": False, "why": str(exc)})
+        if len(batches) == a.max_batches:
+            older.insert(0, day.isoformat())
             continue
-        first_of[b.batch_id] = day
-        batches.append(b)
-        seen.append({"golden_day": day.isoformat(), "used": True, "batch_id": b.batch_id,
-                     "keywords": len(b.keywords), "candidates": len(b.y),
-                     "golden_candidates": int(b.y.sum()), "history_batch": b.history_batch})
-    out: dict[str, Any] = {"features": a.features, "batches": seen}
-    if len(batches) < a.min_batches:
-        return {**out, "why": f"{len(batches)} usable batches; ltr.auto.min_batches is "
-                              f"{a.min_batches}"}
+        try:
+            b = labeled(cfg, day, recipe, golden_table)
+            if b.batch_id in newer_of:
+                raise Unusable(f"batch {b.batch_id} is {newer_of[b.batch_id]}'s too")
+        except Unusable as exc:
+            seen.insert(0, {"golden_day": day.isoformat(), "used": False, "why": str(exc)})
+            continue
+        newer_of[b.batch_id] = day
+        batches.insert(0, b)
+        seen.insert(0, {"golden_day": day.isoformat(), "used": True, "batch_id": b.batch_id,
+                        "keywords": len(b.keywords), "candidates": len(b.y),
+                        "golden_candidates": int(b.y.sum()), "history_batch": b.history_batch})
+    off = _newest_off(cfg, batches)
+    if off is not None:
+        newest_day = batches.pop().day.isoformat()
+        next(e for e in seen if e["golden_day"] == newest_day).update(used=False, why=off)
+    out: dict[str, Any] = {"batches": seen, **({"older": older} if older else {})}
+    if len(batches) < 2:
+        return {**out, "why": f"{len(batches)} usable batches; the gate needs 2"}
     newest = batches[-1]
     earlier = {kw for b in batches[:-1] for kw in b.keywords}
     out["repeated_keywords"] = sum(kw in earlier for kw in newest.keywords)
@@ -350,15 +413,15 @@ def _train(cfg: Config, golden_day: date) -> dict[str, Any]:
         fold, model = _fold(cfg, batches[:k], batches[k], recipe.host_cap, a.seeds)
         out["folds"].append(fold)
     out["placebo"], _ = _fold(cfg, batches[:-1], newest, recipe.host_cap, 1, _shuffled(0))
-    out["baseline"] = _baseline(cfg, newest, model)
-    why = gate(out["folds"], out["placebo"], out["baseline"], a.min_gain_over_bundle)
+    out["champion"] = _baseline(cfg, golden_day, newest, model)
+    why = gate(out["folds"], out["placebo"], out["champion"], a.max_loss)
     if why is not None:
         return {**out, "why": why}
     boosters = fit(cfg, batches, a.seeds)
     history, last = ltr.history_before(golden_table, _midnight(golden_day))
     # The drift reference is every candidate, like the ones the bundle will rank.
     name = ltr.save_bundle(
-        root, golden_day.strftime("%Y%m%d"), replace(recipe, history_batch=last), features,
+        root, golden_day.strftime("%Y%m%d"), replace(recipe, history_batch=last), FEATURES,
         np.vstack([b.x for b in batches]), boosters, history, {
             "kind": "auto", "golden_day": golden_day.isoformat(), "params": a.params,
             "trees": a.trees, "trained_on": [b.batch_id for b in batches],

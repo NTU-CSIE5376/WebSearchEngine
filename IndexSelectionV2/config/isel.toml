@@ -467,10 +467,11 @@ idle_in_transaction_session_timeout = "60s"
 
 [ltr]                                    # `isel rank`: a learned re-ranking of the text
                                          # index's best hits; docs/TEXT_INDEX.md
-mode = "off"                             # off | shadow | on: "on" writes G's rank rate from
-                                         # the first bundle that works and records the
-                                         # text_index ranking beside it, "shadow" the reverse.
-                                         # A G whose top k is saved keeps it whatever this says
+mode = "off"                             # off | on: "on" writes G's rank rate from the
+                                         # first bundle that works and records the
+                                         # text_index ranking beside it; Host2 turns it on
+                                         # in text_index/host2.toml. A G whose top k is
+                                         # saved keeps it whatever this says
 bundles = []                             # model directories under work/ltr, best first; if all
                                          # of them fail, the whole batch keeps the text_index
                                          # ranking. A name pins its files by hash
@@ -485,19 +486,19 @@ num_threads = 4                          # of a prediction; the rank service has
 [ltr.auto]                               # `isel ltr-train`: before each G, a bundle trained
                                          # on the candidates the job saved when it ranked
                                          # the earlier batches; docs/TEXT_INDEX.md
-enabled = false                          # needs mode shadow or on, which save them
-features = "hist"                        # hist | links: links needs an export older than
-                                         # each batch, and each refresh deletes the export
-train_days_before = 1                    # G-1 at 03:00: the refresh cycle of G pulled the
-train_start = "03:00"                    # last batch's golden rows on G-2, before G-1's pull
-min_batches = 2                          # the gate tests the newest on the ones before it
+enabled = false                          # needs mode on, which saves them
+train_start = "03:00"                    # on G-1: the refresh cycle of G pulled the last
+                                         # batch's golden rows on G-2, before G-1's pull
+max_batches = 8                          # the newest usable ones: ~4 months at two a month
 folds = 2                                # newest batches, each tested on the ones before
 seeds = 6
 trees = 500
 bootstrap = 10000                        # keyword resamples of the gate's 95 % interval
-min_gain_over_bundle = 0.0               # rank rate the model must gain on the newest batch
-                                         # over the ltr.bundles entry G would use without
-                                         # it; 0: no worse. Below 0 prefers the newer model
+max_loss = 0.005                         # rank rate the champion may beat the model by on
+                                         # the newest batch, at the 95 % interval's lower
+                                         # end. At a half width of 0.29 points (950
+                                         # keywords) a model as good passes 9 times in 10,
+                                         # one 0.5 points worse 1 in 40
 
 [ltr.auto.params]                        # the Dec 15 bundles' (F) settings; lightgbm.train
 objective = "lambdarank"

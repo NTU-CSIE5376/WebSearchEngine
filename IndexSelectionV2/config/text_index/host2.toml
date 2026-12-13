@@ -26,3 +26,8 @@ mode = "on"                              # from Dec 15: G's rank rate from the l
                                          # next one, and at last to the formula
 bundles = ["20261211-dd7b1395031e",      # F, trained on Dec 1 and Dec 8 golden
            "20261211-dbda12df8eeb"]      # F without the link features: needs no export
+
+[ltr.auto]
+enabled = true                           # from the first G after the deploy (Jan 1): a model
+                                         # trained on G-1 ranks G if it passes the gate;
+                                         # false keeps F and the rows

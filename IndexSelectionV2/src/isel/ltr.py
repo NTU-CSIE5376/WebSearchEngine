@@ -603,15 +603,16 @@ def rank_pages(pages: Sequence[Sequence[tuple[str, str]]], scores: np.ndarray, h
     return out
 
 
-def check_drift(bundle: Bundle, x: np.ndarray, limit: float) -> dict[str, Any]:
-    """The feature whose batch mean moved most, in training standard deviations.
+def check_drift(features: Sequence[str], mean: np.ndarray, sd: np.ndarray,
+                batch_mean: np.ndarray, limit: float) -> dict[str, Any]:
+    """The feature whose batch mean moved most from the training `mean`, in `sd`s.
 
     Raises:
         LtrError: If it moved by more than `limit`.
     """
-    moved = np.abs(x.mean(axis=0, dtype=np.float64) - bundle.mean) / np.maximum(bundle.sd, 1e-9)
+    moved = np.abs(batch_mean - mean) / np.maximum(sd, 1e-9)
     worst = int(moved.argmax())
-    out = {"feature": bundle.features[worst], "sd": round(float(moved[worst]), 3)}
+    out = {"feature": features[worst], "sd": round(float(moved[worst]), 3)}
     if not moved[worst] <= limit:    # NaN fails too
         raise LtrError(f"{out['feature']} moved by {out['sd']} sd from the training data, "
                        f"more than ltr.max_drift {limit}")
@@ -634,7 +635,8 @@ def rerank(cfg: Config, name: str, rows: Rows) -> tuple[dict[str, list[str]], di
     facts: dict[str, Any] = {"candidates": len(x)}
     if set(bundle.features) & set(LINK_FEATURES):
         facts["export"] = rows.meta.get("export_started_at")
-    facts["drift"] = check_drift(bundle, x, cfg.ltr.max_drift)
+    facts["drift"] = check_drift(bundle.features, bundle.mean, bundle.sd,
+                                 x.mean(axis=0, dtype=np.float64), cfg.ltr.max_drift)
     scores = predict(bundle.boosters, x, cfg.ltr.num_threads)
     tops = dict(zip(rows.tokens, rank_pages(pages, scores, bundle.recipe.host_cap,
                                             cfg.text_index.k), strict=True))

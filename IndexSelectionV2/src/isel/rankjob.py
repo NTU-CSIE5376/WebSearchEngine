@@ -11,7 +11,7 @@ Data shape:
   it wrote. `work/rank/<G>.ranked.parquet` keeps each row's flags for audit.
 - `Snapshot` at `work/rank/<G>.snapshot.json`: the batch rows and G's coverage rows as
   the job first saw them measured and consistent.
-- `Tops` at `work/rank/<G>.tops.parquet`, only with `ltr.mode` shadow or on: each
+- `Tops` at `work/rank/<G>.tops.parquet`, only with `ltr.mode` on: each
   keyword's top k by the `text_index` formula and by the learned re-ranking (`isel.ltr`),
   and which of the two is official. Until the re-ranking ends it is a draft.
 - `ltr.Rows` at `work/ltr/rows/<G>.parquet`, with the re-ranking: every keyword's
@@ -50,7 +50,8 @@ measured them: the crawler injects golden URLs after G.
 With the re-ranking on, a step before the shadow ranks the whole batch both ways and
 saves `Tops`; the shadow and the write read it. With `ltr.auto` it first tries the bundle
 `isel ltr-train` adopted for G, which a step before G-1's pull time trains on the rows
-of the earlier G (`TrainLtr`). The formula runs first and is saved as a
+of the earlier G (`TrainLtr`), then the champion: the newest bundle adopted for an
+earlier G (`champion`). The formula runs first and is saved as a
 draft, so a re-ranking that fails leaves the whole batch on the formula, never a mix, and
 uses up no attempt. An outage defers G until `ltr.give_up_h` after its guard window, and a
 bundle that `rank.max_attempts` processes died in is passed over. The step takes minutes,
@@ -715,9 +716,8 @@ def scheduled_record(cfg: Config, now: datetime) -> RankRecord:
 
 
 def train_from(golden_day: date, cfg: Config) -> datetime:
-    """When `isel ltr-train` may train G's bundle: after the last batch's golden rows."""
-    a = cfg.ltr.auto
-    return _day_at(golden_day - timedelta(days=a.train_days_before), a.train_start)
+    """G-1 at `ltr.auto.train_start`: G's refresh cycle pulled the last batch's golden rows."""
+    return _day_at(golden_day - timedelta(days=1), cfg.ltr.auto.train_start)
 
 
 def train_due(cfg: Config, now: datetime, record: RankRecord, ev: Evidence) -> bool:
@@ -1193,12 +1193,19 @@ def ltr_rows(cfg: Config, golden_day: date, ev: Evidence, ports: Ports, index: s
     return rows
 
 
+def _refusals(decision: Mapping[str, Any], golden_day: date, batch: Batch | None) -> list[str]:
+    """Why an adopted bundle may not rank G: it was trained after G began or on G's batch."""
+    problems = []
+    if datetime.fromisoformat(decision["trained_at"]) >= _midnight(golden_day):
+        problems.append(f"it was trained at {decision['trained_at']}, after G began")
+    if batch is not None and batch.id in decision["trained_on"]:
+        problems.append(f"it was trained on batch {batch.id}, the one G measures")
+    return problems
+
+
 def auto_bundle(cfg: Config, golden_day: date, batch: Batch | None
                 ) -> tuple[str | None, dict[str, Any] | None]:
-    """The bundle `isel ltr-train` adopted for G if it may rank G, and the record's note.
-
-    It may not if it was trained on G's own batch or after G began.
-    """
+    """The bundle `isel ltr-train` adopted for G if it may rank G, and the record's note."""
     if not cfg.ltr.auto.enabled:
         return None, None
     decision = read_json(ltr_decision_path(cfg, golden_day))
@@ -1208,30 +1215,52 @@ def auto_bundle(cfg: Config, golden_day: date, batch: Batch | None
                                          "trained_at")}
     if not decision.get("adopted"):
         return None, note
-    problems = []
+    problems = _refusals(decision, golden_day, batch)
     if decision.get("golden_day") != golden_day.isoformat():
-        problems.append(f"the decision is for {decision.get('golden_day')}")
-    if datetime.fromisoformat(decision["trained_at"]) >= _midnight(golden_day):
-        problems.append(f"it was trained at {decision['trained_at']}, after G began")
-    if batch is not None and batch.id in decision["trained_on"]:
-        problems.append(f"it was trained on batch {batch.id}, the one G measures")
+        problems.insert(0, f"the decision is for {decision.get('golden_day')}")
     if problems:
         return None, {**note, "refused": "; ".join(problems)}
     return decision["bundle"], note
+
+
+def champion(cfg: Config, golden_day: date, batch: Batch | None
+             ) -> tuple[str | None, dict[str, Any] | None]:
+    """The bundle the newest decision before G adopted, if it may rank G, and its note.
+
+    It ranks G when G's own training adopted nothing, and that training compares its
+    model with it. A bundle whose files are gone fails when it ranks, like any other:
+    deleting `work/ltr/<bundle>` retires it.
+    """
+    if not cfg.ltr.auto.enabled:
+        return None, None
+    for path in sorted((cfg.work_dir / LTR_AUTO_DIR).glob("*.json"), reverse=True):
+        try:
+            day = date.fromisoformat(path.stem)
+        except ValueError:
+            continue                                # a count of unfinished trainings
+        decision = read_json(path) if day < golden_day else None
+        if not (decision or {}).get("adopted"):
+            continue
+        note = {"bundle": decision["bundle"], "golden_day": day.isoformat()}
+        problems = _refusals(decision, golden_day, batch)
+        if problems:
+            return None, {**note, "refused": "; ".join(problems)}
+        return decision["bundle"], note
+    return None, None
 
 
 def make_tops(cfg: Config, golden_day: date, ev: Evidence, ports: Ports, index: str,
               clock: Clock, *, dry: bool = False) -> Tops:
     """Ranks G's rows by the formula, then by the first bundle that works.
 
-    The bundles are the one `isel ltr-train` adopted for G (`auto_bundle`), then
-    `ltr.bundles`; all of them score the candidates collected once (`ltr_rows`), which
-    counts as part of the first bundle's re-ranking. Their inlinks are optional: an
-    export that cannot be read fails only the bundles with link features, and a refresh
-    step that holds the work lock defers G like an outage until `ltr.give_up_h`. A
-    decision that cannot be read leaves G to `ltr.bundles`. A bundle ranks the whole
-    batch or none of it. An error of the formula raises, as
-    without the re-ranking. An outage during a bundle raises too, so the tick defers,
+    The bundles are the one `isel ltr-train` adopted for G (`auto_bundle`), the
+    `champion`, then `ltr.bundles`; all of them score the candidates collected once
+    (`ltr_rows`), which counts as part of the first bundle's re-ranking. Their inlinks
+    are optional: an export that cannot be read fails only the bundles with link
+    features, and a refresh step that holds the work lock defers G like an outage until
+    `ltr.give_up_h`. A decision that cannot be read leaves G to the next bundle. A bundle
+    ranks the whole batch or none of it. An error of the formula raises, as without the
+    re-ranking. An outage during a bundle raises too, so the tick defers,
     until `ltr.give_up_h` after G's guard window; then, like any other error, it passes to
     the next bundle and at last to the formula alone. The draft keeps the formula's
     ranking for the next tick, and counts the processes that died in a bundle: after
@@ -1257,11 +1286,17 @@ def make_tops(cfg: Config, golden_day: date, ev: Evidence, ports: Ports, index: 
         auto, note = auto_bundle(cfg, golden_day, ev.batch)
     except Exception as exc:
         # A decision is optional like any bundle: one that cannot be read leaves G to
-        # ltr.bundles.
+        # the next bundle.
         log.exception("the ltr decision of %s cannot be used", golden_day)
         auto, note = None, {"refused": f"the decision cannot be used: {_reason(exc)}"}
+    try:
+        held, held_note = champion(cfg, golden_day, ev.batch)
+    except Exception as exc:
+        log.exception("the ltr champion of %s cannot be used", golden_day)
+        held, held_note = None, {"refused": f"the champion cannot be used: {_reason(exc)}"}
     rows = None
-    for bundle in [*([auto] if auto else []), *cfg.ltr.bundles]:
+    for bundle in dict.fromkeys([*([auto] if auto else []), *([held] if held else []),
+                                 *cfg.ltr.bundles]):
         died = draft.unfinished.get(bundle, 0)
         if died >= cfg.rank.max_attempts:
             failed[bundle] = f"{died} processes ended during its re-ranking"
@@ -1286,23 +1321,24 @@ def make_tops(cfg: Config, golden_day: date, ev: Evidence, ports: Ports, index: 
             facts = {}
             continue
         ranked = {**draft.ranked, bundle: top}
-        official = bundle if cfg.ltr.mode == "on" else FORMULA
+        official = bundle
         break
     unsaved = None if rows is None else rows.meta.get("save_error")
     tops = Tops(index, ranked, official, facts={
         "official": official, "failed": failed, **({"auto": note} if note else {}),
+        **({"champion": held_note} if held_note else {}),
         **({"rows_unsaved": unsaved} if unsaved else {}), **facts})
     save(tops)
     return tops
 
 
 def _alert_ltr(cfg: Config, golden_day: date, tops: Tops) -> None:
-    """Says that a bundle could not rank G or G's decision was refused: names only."""
+    """Says that a bundle could not rank G or an adopted bundle was refused: names only."""
     failed = tops.facts.get("failed") or {}
-    refused = (tops.facts.get("auto") or {}).get("refused")
+    refused = [k for k in ("auto", "champion") if (tops.facts.get(k) or {}).get("refused")]
     if failed or refused:
         alert(cfg, "rank ltr", golden_day, f"on {tops.official}",
-              failed=", ".join(failed) or None, auto="refused" if refused else None)
+              failed=", ".join(failed) or None, refused=", ".join(refused) or None)
 
 
 def _compared(ltr: Mapping[str, Any] | None, tops: Tops, key: str,
@@ -1523,7 +1559,8 @@ def _early_step(cfg: Config, now: datetime, record: RankRecord, ports: Ports,
     """A scheduled tick before G-1's pull time: G's training, a pre-pull, or idle.
 
     It reads only the live run, the dataset's pull record and whether G has a training
-    decision: no index, pin or metricdb. A training that does not adopt a model alerts.
+    decision: no index, pin or metricdb. A training that does not adopt a model or leaves
+    out a batch it found alerts.
     """
     text_run, text_complete = pulled(cfg)
     ev = Evidence(None, (), {}, ports.live_run(), (), text_run=text_run,
@@ -1532,9 +1569,13 @@ def _early_step(cfg: Config, now: datetime, record: RankRecord, ports: Ports,
     decision = plan(cfg, now, record, ev, scheduled=True)
     if isinstance(decision, TrainLtr):
         out = _train_ltr(cfg, record.golden_day, ports, clock)
+        left_out = ", ".join(b["golden_day"] for b in out.get("batches", ()) if not b["used"])
         if not out.get("adopted"):
             alert(cfg, "rank ltr-train", record.golden_day, "without a new model",
-                  why=out.get("why"))
+                  why=out.get("why"), left_out=left_out or None)
+        elif left_out:
+            alert(cfg, "rank ltr-train", record.golden_day, f"with {out['bundle']}",
+                  left_out=left_out)
         return decision, record
     if isinstance(decision, Pull):
         return decision, _pull(cfg, now, record, ev, ports)

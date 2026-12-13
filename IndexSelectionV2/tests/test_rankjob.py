@@ -1344,17 +1344,6 @@ def test_ltr_on_writes_the_re_ranking_and_records_the_formula(ltr_world):
     assert RankRecord.from_json(record.to_json()) == record
 
 
-def test_ltr_shadow_writes_the_formula_and_records_the_re_ranking(ltr_world):
-    w = ltr_world
-    _ltr(w, "shadow")
-    w.tick(MEASURE)
-    record = w.record()
-    assert w.ranked() == RANKED and record.shadow == SHADOW
-    assert record.ltr["official"] == rankjob.FORMULA
-    assert record.ltr["compared"]["scorer"] == LINKS
-    assert _head(record.ltr["compared"]["tags"]) == LTR_RANKED["head", "total"]
-
-
 def test_without_ltr_g_leaves_no_trace_of_it(world):
     _built(world)
     world.tick(MEASURE)
@@ -1379,9 +1368,9 @@ def test_a_bundle_that_fails_passes_the_whole_batch_to_the_next(ltr_world, error
 
 @pytest.mark.parametrize(("case", "text"), [
     ("none", None),
-    ("links fails", f"on {HIST} (failed: {LINKS}, auto: none)"),
-    ("every one fails", f"on formula (failed: {LINKS}, {HIST}, auto: none)"),
-    ("decision refused", f"on {LINKS} (failed: none, auto: refused)")])
+    ("links fails", f"on {HIST} (failed: {LINKS}, refused: none)"),
+    ("every one fails", f"on formula (failed: {LINKS}, {HIST}, refused: none)"),
+    ("decision refused", f"on {LINKS} (failed: none, refused: auto)")])
 def test_a_bundle_that_fails_or_a_refused_decision_alerts_with_names_only(ltr_world, alerts,
                                                                            case, text):
     w = ltr_world
@@ -1768,6 +1757,72 @@ def test_without_an_adopted_bundle_g_uses_the_config_s(ltr_world):
     _auto(w, adopted=False, bundle=None, why="1 usable batches")
     w.tick(MEASURE)
     assert w.reranks == [LINKS] and w.record().ltr["auto"]["why"] == "1 usable batches"
+    assert "champion" not in w.record().ltr
+
+
+CHAMP = "20261101-00000000cccc"     # the bundle adopted for the G before, 2026-11-01
+
+
+def _champion(w, **decision):
+    _auto(w, **{"day": date(2026, 11, 1), "golden_day": "2026-11-01", "bundle": CHAMP,
+                "trained_on": [19, 20], "trained_at": "2026-10-31T03:20:00+00:00", **decision})
+
+
+@pytest.mark.parametrize("own", [None, {"adopted": False, "bundle": None, "why": "lost"}])
+def test_the_champion_ranks_g_when_g_s_training_adopted_nothing(ltr_world, own):
+    w = ltr_world
+    _champion(w)
+    if own is not None:
+        _auto(w, **own)
+    w.tick(MEASURE)
+    record = w.record()
+    assert w.reranks == [CHAMP] and record.ltr["official"] == CHAMP
+    assert record.ltr["champion"] == {"bundle": CHAMP, "golden_day": "2026-11-01"}
+
+
+def test_a_newer_adopted_bundle_replaces_the_champion_and_one_not_adopted_does_not(ltr_world):
+    w = ltr_world
+    _champion(w)
+    _auto(w, day=date(2026, 11, 8), golden_day="2026-11-08", adopted=False, bundle=None)
+    _auto(w, day=date(2026, 10, 16), golden_day="2026-10-16", bundle="20261016-00000000dddd",
+          trained_at="2026-10-15T03:20:00+00:00")
+    assert rankjob.champion(w.cfg, G, None) == (CHAMP, {"bundle": CHAMP,
+                                                         "golden_day": "2026-11-01"})
+    # A decision of G itself or later is never its champion.
+    assert rankjob.champion(w.cfg, date(2026, 11, 1), None)[0] == "20261016-00000000dddd"
+
+
+def test_g_s_own_bundle_comes_before_the_champion_and_f_after_it(ltr_world, alerts):
+    w = ltr_world
+    _champion(w)
+    _auto(w, trained_on=[21])
+    w.rerank_errors = {AUTO: ltr.LtrError("bundle 20261116-00000000aaaa is missing"),
+                       CHAMP: ltr.LtrError("bundle 20261101-00000000cccc is missing")}
+    w.tick(MEASURE)
+    record = w.record()
+    assert w.reranks == [AUTO, CHAMP, LINKS] and record.ltr["official"] == LINKS
+    assert set(record.ltr["failed"]) == {AUTO, CHAMP}
+    assert alerts == [f"isel rank ltr: golden day {G} ended on {LINKS} "
+                      f"(failed: {AUTO}, {CHAMP}, refused: none)"]
+
+
+def test_a_champion_that_could_know_g_is_passed_over(ltr_world, alerts):
+    w = ltr_world
+    _champion(w, trained_on=[21, 22])
+    w.tick(MEASURE)
+    record = w.record()
+    assert w.reranks == [LINKS] and record.ltr["official"] == LINKS
+    assert "trained on batch 22" in record.ltr["champion"]["refused"]
+    assert alerts == [f"isel rank ltr: golden day {G} ended on {LINKS} "
+                      "(failed: none, refused: champion)"]
+
+
+def test_without_ltr_auto_a_champion_takes_no_part(ltr_world):
+    w = ltr_world
+    _champion(w)
+    w.cfg = replace(w.cfg, "ltr", auto=dataclasses.replace(w.cfg.ltr.auto, enabled=False))
+    w.tick(MEASURE)
+    assert w.reranks == [LINKS] and "champion" not in w.record().ltr
 
 
 TRAIN = datetime(2026, 11, 30, 3, 0, tzinfo=UTC)          # NEXT_G-1 at ltr.auto.train_start
@@ -1806,8 +1861,21 @@ def test_a_training_error_uses_no_attempt_and_one_without_a_model_alerts(ltr_wor
     assert out["why"].startswith("early tick deferred") and w.record(NEXT_G).attempts == 0
     w.train_error = None
     w.tick(TRAIN + timedelta(minutes=10))
-    assert w.trains == [NEXT_G, NEXT_G] and alerts[0][1] == {"why": "1 usable batches"}
+    assert w.trains == [NEXT_G, NEXT_G]
+    assert alerts[0][1] == {"why": "1 usable batches", "left_out": None}
     assert not rankjob.ltr_unfinished_path(w.cfg, NEXT_G).exists()
+
+
+def test_a_training_that_leaves_out_a_batch_alerts_with_its_day(ltr_world, alerts):
+    w = ltr_world
+    _auto(w)
+    _done(w)
+    w.decision = {"adopted": True, "bundle": "20261201-00000000eeee", "batches": [
+        {"golden_day": "2026-11-01", "used": False, "why": "its rows are off"},
+        {"golden_day": "2026-11-16", "used": True}]}
+    w.tick(TRAIN)
+    assert alerts == [f"isel rank ltr-train: golden day {NEXT_G} ended with "
+                      "20261201-00000000eeee (left_out: 2026-11-01)"]
 
 
 def test_a_training_that_kills_its_process_is_given_up_after_max_attempts(ltr_world, alerts):

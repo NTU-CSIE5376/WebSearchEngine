@@ -346,10 +346,13 @@ def test_a_batch_far_from_the_training_data_is_refused(world, tmp_path):
 def test_a_nan_feature_is_drift(tmp_path):
     bundle = ltr.load_bundle(tmp_path, _save(tmp_path))
     x = np.zeros((3, len(ltr.FEATURES)))
-    assert ltr.check_drift(bundle, x, 0.5)["sd"] == 0.0
+    def drift(x):
+        return ltr.check_drift(bundle.features, bundle.mean, bundle.sd, x.mean(axis=0), 0.5)
+
+    assert drift(x)["sd"] == 0.0
     x[1, 4] = np.nan
     with pytest.raises(LtrError, match=ltr.FEATURES[4]):
-        ltr.check_drift(bundle, x, 0.5)
+        drift(x)
 
 
 def test_no_candidates_for_the_whole_batch_is_an_error(world, tmp_path):

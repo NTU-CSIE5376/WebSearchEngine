@@ -274,13 +274,13 @@ same day.
   counts in the record: indexed as Metric reads it (a lookup URL in
   `selected_urls_current`), ranked on G's index. Shards are unknown then, so only the
   total. It writes nothing to metricdb.
-- **The learned re-ranking** (`isel.ltr`, `[ltr]`; off by default). With `ltr.mode`
-  "shadow" or "on", a step before the shadow ranks the whole batch twice: by the
-  `text_index` formula, as above, and by the first of `ltr.bundles` that works. Both top
-  10s go into one file, `work/rank/<G>.tops.parquet`, with the scorer that is official:
-  the bundle with "on", the formula with "shadow". The shadow counts and the write read
-  that file, and the record's `ltr` holds the other scorer's counts, so every G measures
-  both.
+- **The learned re-ranking** (`isel.ltr`, `[ltr]`; off in the base config, on in
+  `config/text_index/host2.toml`). With `ltr.mode = "on"`, a step before the shadow ranks
+  the whole batch twice: by the `text_index` formula, as above, and by the first bundle
+  that works. Both top 10s go into one file, `work/rank/<G>.tops.parquet`, with the
+  scorer that is official: that bundle, or the formula if none worked. The shadow counts
+  and the write read that file, and the record's `ltr` holds the other scorer's counts,
+  so every G measures both.
   - *Candidates*: the union of two searches of 200 hits that share the formula's fields
     and ask for 75 % of the words of a keyword of three or more. One scales BM25 by the
     list rank over the best 4,500, the other, with a larger weight, over the best 80,000.
@@ -317,8 +317,8 @@ same day.
     G's rows: a keyword whose rows were gone while a bundle ranked is ranked again.
   - *Fixed with the bundles*: a bundle's candidates read `text_index.prior_scaling_factor`
     and `text_index.shards` from the config, and its list rank feature the index's
-    `sel_prior` (`prior_scale`). Change none of them while `ltr.mode` is not "off".
-  - *Switching it on* (`config/text_index/host2.toml` since Dec 15):
+    `sel_prior` (`prior_scale`). Change none of them while `ltr.mode` is "on".
+  - *Switching it on* (`config/text_index/host2.toml`, from Dec 15 on):
     1. Copy each bundle directory of `ltr.bundles` into `work/ltr`, readable by the
        service's user (1014:1015 on Host2). A bundle that is missing or unreadable when
        G is ranked shows in the record's `ltr.failed` and in an alert. The Dec 15 bundles learned
@@ -331,21 +331,28 @@ same day.
        the bundles that failed and why (`failed`), and the formula's counts
        (`compared`). `rank --dry-run` re-ranks only a G with no snapshot yet; it reads
        metricdb under the hourly window only.
-    4. To switch it off for G, set `mode = "off"` and recreate rank again. That is
-       enough before Metric measures G. Once `<G>.tops.parquet` names its official
+    4. To switch it off for G, set `mode = "off"` and `ltr.auto.enabled = false`, and
+       recreate rank again. That is enough before Metric measures G. Once
+       `<G>.tops.parquet` names its official
        scorer, the job keeps it whatever the config says: also delete that file, but
        only while `<G>.snapshot.json` does not exist. A snapshot means the write began,
        and it must keep its ranking.
-- **A new bundle before each G** (`isel.ltrtrain`, `[ltr.auto]`; off by default). While
+- **A new bundle before each G** (`isel.ltrtrain`, `[ltr.auto]`; on in
+  `config/text_index/host2.toml`). While
   the re-ranking runs, the job saves G's candidates once, in `work/ltr/rows/<G>.parquet`:
   every keyword's pages on G's pinned index with their BM25, list rank and inlinks, the
   formula's top 10, and when the batch was created, the index built and its list cut.
   All bundles of G score these rows, and a process that died after the collection reads
   them again. Rows that cannot be saved still rank G: the record's `ltr.rows_unsaved`
-  names the error, and no later bundle learns from G. From `ltr.auto.train_start` on G-`train_days_before` until G-1's
-  `rank.pull_start`, a tick trains G's bundle on the rows of every done G before it, and
-  writes the decision to `work/ltr/auto/<G>.json`. G then tries that bundle before
-  `ltr.bundles`; the record's `ltr.auto` says which one it was and why.
+  names the error, and no later bundle learns from G. On G-1 from `ltr.auto.train_start`
+  until `rank.pull_start`, a tick trains G's bundle on the rows of the done Gs before it,
+  and writes the decision to `work/ltr/auto/<G>.json`. G then tries, in order:
+
+  1. the bundle adopted for G (the record's `ltr.auto` says which one and why);
+  2. the champion: the bundle the newest decision before G adopted (the record's
+     `ltr.champion`);
+  3. `ltr.bundles`, the F bundles: a fallback only, never compared in the gate;
+  4. the formula.
   - *No answer of a batch in its own training rows.* Each refresh trains the list on
     every golden batch created before its snapshot, so a batch's golden URLs rise in the
     list rank of every later list. A batch's rows are used only if the decision can show:
@@ -362,43 +369,64 @@ same day.
     again and leaves out a batch that fails, with the reason. A batch two golden days
     measured counts once. The bundle for G holds the history of the batches created
     before G, and it is refused for a G whose batch it learned from or that began before
-    it was trained.
+    it was trained. So is a champion.
+  - *Each batch must be the one its record measured.* The formula's top 10 saved with
+    its rows must give exactly the ranked counts in its record: `tags` if the formula
+    was official, else `ltr.compared.tags`. That catches rows of another index or a
+    backfill that searched differently. The training takes the `ltr.auto.max_batches`
+    newest batches that pass (`older` lists the rest) and never reads the older rows.
+    The newest of them, the gate's test batch, is left out if a feature mean sits more
+    than `ltr.max_drift` standard deviations off the other batches' candidates: the
+    test its rows would face as the input of a bundle trained on them. A reference of
+    every candidate, like a bundle's, takes in the slow drift of the history features
+    from batch to batch. Of two batches, a newest one off the other leaves one, and
+    nothing is adopted.
   - *The gate.* Each of the `ltr.auto.folds` newest batches is ranked by a model trained
     on the batches before it, with the rank job's own counting. A bundle is adopted only
     if the newest fold beats the formula with a keyword-bootstrap 95 % interval above 0,
     the folds' mean gain is not negative, and a model of labels shuffled within each
-    keyword does not beat the formula by the same test. On the newest batch it must also
-    gain at least `ltr.auto.min_gain_over_bundle` over the bundle G would use without it
-    (`baseline`): the first of `ltr.bundles` that can rank that batch and never learned
-    from it, by its notes' `trained_on` and its history. Without one the test is skipped.
-    Then it is trained on every usable batch, and its drift reference is every candidate
-    of them, like the ones it ranks. Fewer than `ltr.auto.min_batches` usable batches
-    adopt nothing.
-  - *Failures* adopt nothing: G uses `ltr.bundles` and the formula as before, and an
-    alert says why. An error is written as the decision, so no tick retries it: `why`
+    keyword does not beat the formula by the same test. If there is a champion, the
+    newest fold's model must also not lose to it on the newest batch by more than
+    `ltr.auto.max_loss` at the interval's lower end (the decision's `champion`). At the
+    half width of 950 keywords, 0.29 points, a model as good as the champion passes 9
+    times in 10, one 0.5 points worse 1 time in 40. Without a champion that test is
+    skipped, as it is, with the reason in `champion.skipped`, for one whose notes do not
+    name the batches it learned from, that learned from the newest batch, or that cannot
+    rank it. `ltr.bundles` take no part. Then the bundle is trained on every usable
+    batch, and its drift reference is every candidate of them, like the ones it ranks.
+    Fewer than two usable batches adopt nothing.
+  - *Failures* adopt nothing: G uses the champion, `ltr.bundles` and the formula as
+    before, and an alert says why. A training that leaves out a batch alerts with the
+    batch's golden day even when it adopts a bundle. An error is written as the decision, so no tick retries it: `why`
     names its class, `error` its message. Delete the decision, or run `ltr-train`, to
     train again. A training uses no attempt of G. A training whose process dies leaves
     `work/ltr/auto/<G>.unfinished.json`; after `rank.max_attempts` of them the job writes
     a decision that adopts nothing instead of training again at every tick. Delete both
-    files to train again. A decision the job refuses for G alerts too. A batch whose files cannot be read is
-    left out with the reason, and a decision that cannot be read leaves G to
-    `ltr.bundles`.
-  - *Inlinks.* Each refresh cycle deletes the export, so a backfill rarely finds one
-    from before its batch. `ltr.auto.features = "hist"` trains without them; "links"
-    leaves out every batch without inlinks.
-  - *First batches.* Only a G whose pinned index still exists can be backfilled. Dec 1's
-    was deleted, and every later index was built after Dec 1 was created, so Dec 1
-    cannot be used. Dec 8's (`isel-text-20261207t173855567372z`) is the alias's index
-    until Dec 15's build, which keeps it (`keep_prev`); the next build deletes it. Dec 15
-    is ranked by code that saves no rows: backfill it while its index exists too. With
-    Dec 8 and Dec 15 alone, the first gate compares a model of Dec 8 with F, which
-    learned from Dec 1 and Dec 8, so it will likely adopt nothing; a third batch makes
-    the comparison even. Do not lower `ltr.auto.min_gain_over_bundle` after reading a
-    decision: that tunes it on the test batch.
-  - *Switching it on.* The base config has `ltr.mode = "off"`, and `ltr.auto` needs the
-    re-ranking. An overlay for a G after Dec 15 sets `[ltr] mode = "on"`, `bundles` to
-    F, and `[ltr.auto] enabled = true`; backfill the first batches before G-1's
-    `ltr.auto.train_start`.
+    files to train again. A decision or champion the job refuses for G alerts too. A
+    batch whose files cannot be read is left out with the reason, and a decision that
+    cannot be read leaves G to the next bundle. To retire an adopted bundle, delete
+    `work/ltr/<bundle>`: it fails when it ranks, with an alert, and the next one ranks
+    G. To stop the training alone, set `ltr.auto.enabled = false`: G is ranked by
+    `ltr.bundles` again and no champion is used.
+  - *Inlinks.* The training uses none. Each refresh cycle deletes the export, so a
+    backfill rarely finds one from before its batch, and the list rank already holds
+    the selection model's inlink features. The rows keep them for the F bundle with
+    link features.
+  - *First batches.* Only a G whose pinned index still exists can be backfilled
+    (`isel ltr-backfill --golden-day G`). Dec 1's was deleted, and every later index was
+    built after Dec 1 was created, so Dec 1 cannot be used. Host2 keeps no previous
+    index (`keep_prev = false`), so Dec 15's build deletes Dec 8's
+    (`isel-text-20261207t173855567372z`) unless a pin file without `golden_day` holds
+    it: delete that pin once Dec 8 is backfilled. Dec 15 is ranked by code that saves no
+    rows: backfill it before the Dec 31 build deletes its index. The first training,
+    for Jan 1, then tests a model of Dec 8 on Dec 15; with no champion it is adopted if
+    it beats the formula. Do not change `ltr.auto` after reading a decision: that tunes
+    it on the test batch.
+  - *Switching it on.* The base config has `ltr.mode = "off"`, so tests and other hosts
+    run without it. `config/text_index/host2.toml`, which only the text-index and rank
+    services pass, sets `[ltr] mode = "on"`, `bundles` to F and `[ltr.auto] enabled =
+    true`; the settings hold for every golden day. Backfill the first batches before
+    G-1's `ltr.auto.train_start`.
 - **Snapshot.** Metric records no measurement id: a strategy rerun deletes a keyword's
   `metric_url` rows and inserts new ones (new ids, flags false, `shard_id` NULL), and a
   re-measure rewrites the flags in place. So before it ranks, the job needs:
