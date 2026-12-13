@@ -363,7 +363,7 @@ def test_a_bundle_name_pins_every_file(tmp_path):
     assert _save(tmp_path) == name           # the same training again: the same bundle
     loaded = ltr.load_bundle(tmp_path, name)
     assert loaded.recipe == RECIPE and loaded.features == ltr.FEATURES
-    assert len(loaded.boosters) == 2
+    assert len(loaded.boosters) == 2 and loaded.notes == {"kind": "test"}
     for file in ("model-1.txt", ltr.HISTORY, ltr.META):
         path = tmp_path / name / file
         data = path.read_bytes()

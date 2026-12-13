@@ -344,6 +344,7 @@ class Bundle:
     sd: np.ndarray
     boosters: tuple[lgb.Booster, ...]
     history: History
+    notes: dict[str, Any]            # how it was trained, e.g. `trained_on` batch ids
 
 
 def _digest(data: bytes) -> str:
@@ -400,7 +401,7 @@ def load_bundle(root: Path, name: str) -> Bundle:
         name, recipe, tuple(meta["features"]), np.array(meta["mean"]), np.array(meta["sd"]),
         tuple(lgb.Booster(model_str=files[f"model-{n}.txt"].decode())
               for n in range(meta["models"])),
-        History(recipe, pq.read_table(pa.BufferReader(files[HISTORY]))))
+        History(recipe, pq.read_table(pa.BufferReader(files[HISTORY]))), meta["notes"])
 
 
 # ---------------------------------------------------------------- ranking a batch

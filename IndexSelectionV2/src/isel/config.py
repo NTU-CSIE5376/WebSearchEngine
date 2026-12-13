@@ -335,6 +335,7 @@ class LtrAutoCfg:
     seeds: int                   # models per bundle, summed
     trees: int
     bootstrap: int               # keyword resamples of the gate's interval
+    min_gain_over_bundle: float  # over ltr.bundles on the newest batch, in rank rate
     params: dict[str, int | float | str | bool]    # passed to lightgbm.train as-is
 
 
@@ -716,6 +717,7 @@ def _validate_ltr(cfg: Config, need: Any) -> None:
     need(a.min_batches >= 2, "ltr.auto.min_batches must be >= 2: the gate tests on one of them")
     need(min(a.folds, a.seeds, a.trees) >= 1, "ltr.auto.folds, seeds and trees must be >= 1")
     need(a.bootstrap >= 100, "ltr.auto.bootstrap must be >= 100")
+    need(-1 < a.min_gain_over_bundle < 1, "ltr.auto.min_gain_over_bundle must be in (-1, 1)")
     need(a.params.get("objective") == "lambdarank", "ltr.auto.params.objective must be lambdarank")
     need(not set(a.params) & {"num_threads", "seed", *LGBM_THREAD_ALIASES},
          "ltr.auto.params must not set threads or the seed: ltr.num_threads and the seeds do")

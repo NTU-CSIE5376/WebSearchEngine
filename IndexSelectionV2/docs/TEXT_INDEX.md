@@ -365,8 +365,11 @@ same day.
     on the batches before it, with the rank job's own counting. A bundle is adopted only
     if the newest fold beats the formula with a keyword-bootstrap 95 % interval above 0,
     the folds' mean gain is not negative, and a model of labels shuffled within each
-    keyword does not beat the formula by the same test. Then it is trained on every
-    usable batch, and its drift reference is every candidate
+    keyword does not beat the formula by the same test. On the newest batch it must also
+    gain at least `ltr.auto.min_gain_over_bundle` over the bundle G would use without it
+    (`baseline`): the first of `ltr.bundles` that can rank that batch and never learned
+    from it, by its notes' `trained_on` and its history. Without one the test is skipped.
+    Then it is trained on every usable batch, and its drift reference is every candidate
     of them, like the ones it ranks. Fewer than `ltr.auto.min_batches` usable batches
     adopt nothing.
   - *Failures* adopt nothing: G uses `ltr.bundles` and the formula as before, and an

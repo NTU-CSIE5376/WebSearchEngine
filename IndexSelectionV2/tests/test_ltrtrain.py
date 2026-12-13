@@ -170,16 +170,69 @@ def test_rows_of_another_index_or_inlinks_of_a_later_export_are_left_out(cfg):
 
 
 FOLD = {"test": "2026-12-01", "gain": 0.03, "interval": [0.01, 0.05]}
+PLACEBO = {**FOLD, "interval": [-0.2, 0.1]}
+NO_BASE = {"bundle": None, "test": "2026-12-01", "skipped": {}}
+BASE = {"bundle": "20261130-0123456789ab", "test": "2026-12-01", "gain": 0.0}
 
 
-@pytest.mark.parametrize(("folds", "placebo", "why"), [
-    ([FOLD], {**FOLD, "interval": [-0.2, 0.1]}, None),
-    ([FOLD, {**FOLD, "interval": [0.0, 0.05]}], FOLD, "its lower end is not above 0"),
-    ([{**FOLD, "gain": -0.09}, FOLD], {**FOLD, "interval": [-0.2, 0.1]}, "mean gain"),
-    ([FOLD], FOLD, "a model of shuffled labels beats the formula")])
-def test_the_gate(folds, placebo, why):
-    out = ltrtrain.gate(folds, placebo)
+@pytest.mark.parametrize(("folds", "placebo", "baseline", "min_gain", "why"), [
+    ([FOLD], PLACEBO, NO_BASE, 0.0, None),
+    ([FOLD, {**FOLD, "interval": [0.0, 0.05]}], FOLD, NO_BASE, 0.0,
+     "its lower end is not above 0"),
+    ([{**FOLD, "gain": -0.09}, FOLD], PLACEBO, NO_BASE, 0.0, "mean gain"),
+    ([FOLD], FOLD, NO_BASE, 0.0, "a model of shuffled labels beats the formula"),
+    ([FOLD], PLACEBO, BASE, 0.0, None),
+    ([FOLD], PLACEBO, {**BASE, "gain": -0.002}, 0.0,
+     "gains -0.002 over 20261130-0123456789ab, which G would use without it"),
+    ([FOLD], PLACEBO, {**BASE, "gain": -0.002}, -0.01, None)])
+def test_the_gate(folds, placebo, baseline, min_gain, why):
+    out = ltrtrain.gate(folds, placebo, baseline, min_gain)
     assert out is None if why is None else why in out
+
+
+def _bundle(cfg, best, notes, features=ltrtrain.FEATURE_SETS["hist"], recipe=RECIPE):
+    return ltr.save_bundle(cfg.work_dir / ltr.LTR_DIR, "20261130", recipe, features,
+                           np.outer([-500.0, 500.0], np.ones(len(features))),
+                           [_model(features, best)], ltr.history_rows(_history(), 21), notes)
+
+
+def test_the_model_is_compared_with_the_bundle_g_would_use_without_it(cfg):
+    _world(cfg)
+    first = cfg.ltr.bundles[0]                  # its notes name no batches
+    learned = _bundle(cfg, "bb", {"trained_on": [21, 22]})
+    late = _bundle(cfg, "bb", {"trained_on": [20, 21]},
+                   recipe=dataclasses.replace(RECIPE, history_batch=22))
+    links = _bundle(cfg, "bb", {"trained_on": [20, 21]}, ltrtrain.FEATURE_SETS["links"])
+    weak = _bundle(cfg, "is_root", {"trained_on": [20, 21]})   # one score for all pages
+    cfg = replace(cfg, "ltr", bundles=[first, learned, late, links, weak])
+    decision = ltrtrain.train_next(cfg, NEXT)
+    base = decision["baseline"]
+    assert decision["adopted"] and (base["bundle"], base["test"]) == (weak, "2026-12-01")
+    assert base["gain"] > 0 and base["interval"][0] > 0
+    assert base["rates"]["head"] < decision["folds"][-1]["model"]["head"]
+    assert list(base["skipped"]) == [first, learned, late, links]
+    assert "do not name the batches" in base["skipped"][first]
+    assert "learned from batch 22" in base["skipped"][learned]
+    assert "learned from batch 22" in base["skipped"][late]
+    assert "have no inlinks" in base["skipped"][links]
+
+
+def test_a_model_no_better_than_the_bundle_g_would_use_is_not_adopted(cfg):
+    _world(cfg)
+    best = _bundle(cfg, "bb", {"trained_on": [20, 21]})     # the golden page's own feature
+    auto = dataclasses.replace(cfg.ltr.auto, min_gain_over_bundle=0.01)
+    cfg = replace(cfg, "ltr", bundles=[cfg.ltr.bundles[0], best], auto=auto)
+    decision = ltrtrain.train_next(cfg, NEXT)
+    assert not decision["adopted"] and decision["bundle"] is None
+    assert decision["baseline"]["bundle"] == best and decision["baseline"]["gain"] <= 0
+    assert f"over {best}, which G would use without it" in decision["why"]
+    assert not list((cfg.work_dir / ltr.LTR_DIR).glob("20261216-*"))
+
+
+def test_without_a_bundle_to_compare_the_gate_skips_the_comparison(cfg):
+    _world(cfg)
+    decision = ltrtrain.train_next(cfg, NEXT)
+    assert decision["adopted"] and decision["baseline"]["bundle"] is None
 
 
 def test_the_drift_reference_is_every_candidate_like_the_ones_ranked(cfg):

@@ -27,14 +27,16 @@ trained on the batches before it. A model is adopted only if, on the newest fold
 rate beats the formula's with a keyword-bootstrap 95 % interval above 0, the folds' mean
 gain is not negative, and a model trained on labels shuffled within each keyword does not
 beat the formula by the same test: if it did, the evaluation would be counting something
-other than the model. The settings are fixed in `ltr.auto`: nothing is tuned on a test
-batch.
+other than the model. It must also gain at least `ltr.auto.min_gain_over_bundle` over the
+bundle G would use without it (`_baseline`), the first of `ltr.bundles` that never
+learned from the newest batch and can rank it. The settings are fixed in `ltr.auto`:
+nothing is tuned on a test batch.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -91,6 +93,7 @@ class Labeled:
     formula: dict[str, list[str]]              # the text_index formula's top k
     golden: tuple[GoldenRow, ...]              # the snapshot's rows of a golden tag
     history_batch: int
+    rows: ltr.Rows                             # of `keywords`: what another bundle ranks
 
 
 def provenance(rows: ltr.Rows, index: str, batch_id: int, recipe: ltr.Recipe) -> list[str]:
@@ -163,7 +166,7 @@ def labeled(cfg: Config, day: date, recipe: ltr.Recipe, features: Sequence[str],
     y = np.array([i in ids[kw] for kw, found in zip(keywords, pages, strict=True)
                   for i, _ in found], np.float32)
     return Labeled(day, snapshot.batch_id, created, x, y, pages, keywords,
-                   {kw: formula[kw] for kw in keywords}, golden, last)
+                   {kw: formula[kw] for kw in keywords}, golden, last, rows)
 
 
 def _design(batches: Sequence[Labeled], label: Callable[[Labeled], np.ndarray]
@@ -208,7 +211,8 @@ def fit(cfg: Config, batches: Sequence[Labeled], seeds: int,
             for s in range(seeds)]
 
 
-def _rates(cfg: Config, b: Labeled, tops: dict[str, list[str]]) -> tuple[dict[str, Any], set]:
+def _rates(cfg: Config, b: Labeled, tops: Mapping[str, list[str]]
+           ) -> tuple[dict[str, Any], set]:
     """Each tag's rank rate as the job writes it, and the canonical URLs ranked."""
     tags = [t for t in cfg.golden.tags if any(t in r.tags for r in b.golden)]
     ranking = count_ranks(b.golden, tops.__getitem__, tags, cfg.rank)
@@ -226,24 +230,66 @@ def evaluate(cfg: Config, boosters: Sequence[lgb.Booster], b: Labeled,
                     strict=True))
 
 
-def _fold(cfg: Config, train: Sequence[Labeled], test: Labeled, host_cap: int,
-          seeds: int, label: Callable[[Labeled], np.ndarray] = lambda b: b.y
-          ) -> dict[str, Any]:
-    boosters = fit(cfg, train, seeds, label)
-    model, model_urls = _rates(cfg, test, evaluate(cfg, boosters, test, host_cap))
-    formula, formula_urls = _rates(cfg, test, test.formula)
+def _compare(cfg: Config, test: Labeled, base: Mapping[str, list[str]],
+             model: Mapping[str, list[str]]) -> dict[str, Any]:
+    """Each tag's rank rate of `base` and `model` on `test`, and model minus base.
+
+    The gain counts ranked golden URLs; its 95 % interval resamples keywords.
+    """
+    base_rates, base_urls = _rates(cfg, test, base)
+    model_rates, model_urls = _rates(cfg, test, model)
     queries: dict[str, set[str]] = {}
     for r in test.golden:
         queries.setdefault(r.keyword, set()).add(canonicalize(r.url))
     urls = set().union(*queries.values())
-    lo, hi = paired_bootstrap(queries, formula_urls, model_urls, cfg.ltr.auto.bootstrap, 0)
-    gain = (len(model_urls) - len(formula_urls)) / len(urls)
-    return {"train": [b.day.isoformat() for b in train], "test": test.day.isoformat(),
-            "model": model, "formula": formula, "gain": round(gain, 5),
+    lo, hi = paired_bootstrap(queries, base_urls, model_urls, cfg.ltr.auto.bootstrap, 0)
+    return {"model": model_rates, "base": base_rates,
+            "gain": round((len(model_urls) - len(base_urls)) / len(urls), 5),
             "interval": [round(lo, 5), round(hi, 5)]}
 
 
-def gate(folds: Sequence[dict[str, Any]], placebo: dict[str, Any]) -> str | None:
+def _fold(cfg: Config, train: Sequence[Labeled], test: Labeled, host_cap: int,
+          seeds: int, label: Callable[[Labeled], np.ndarray] = lambda b: b.y
+          ) -> tuple[dict[str, Any], dict[str, list[str]]]:
+    """A model of `train` against the formula on `test`, and the model's top k."""
+    model = evaluate(cfg, fit(cfg, train, seeds, label), test, host_cap)
+    c = _compare(cfg, test, test.formula, model)
+    return {"train": [b.day.isoformat() for b in train], "test": test.day.isoformat(),
+            "model": c["model"], "formula": c["base"], "gain": c["gain"],
+            "interval": c["interval"]}, model
+
+
+def _baseline(cfg: Config, test: Labeled, model: Mapping[str, list[str]]) -> dict[str, Any]:
+    """`test` ranked by the bundle G would use without the model, against the model.
+
+    That is the first of `ltr.bundles` that may and can rank it. It may if its notes name
+    the batches it learned from, `test`'s is not one, and its history ends before `test`:
+    else the comparison would favour it. It can if `ltr.rerank` takes the rows: as on G,
+    any error passes to the next. Without one, `bundle` is None and the gate skips it.
+    """
+    root = cfg.work_dir / ltr.LTR_DIR
+    skipped: dict[str, str] = {}
+    for name in cfg.ltr.bundles:
+        try:
+            bundle = ltr.load_bundle(root, name)
+            trained_on = bundle.notes.get("trained_on")
+            if not isinstance(trained_on, list):
+                raise ltr.LtrError("its notes do not name the batches it learned from")
+            if test.batch_id in trained_on or bundle.recipe.history_batch >= test.batch_id:
+                raise ltr.LtrError(f"it learned from batch {test.batch_id}")
+            tops, _ = ltr.rerank(cfg, name, test.rows)
+        except Exception as exc:
+            log.warning("%s is no baseline for %s: %s", name, test.day, exc)
+            skipped[name] = _reason(exc)
+            continue
+        c = _compare(cfg, test, tops, model)
+        return {"bundle": name, "test": test.day.isoformat(), "rates": c["base"],
+                "gain": c["gain"], "interval": c["interval"], "skipped": skipped}
+    return {"bundle": None, "test": test.day.isoformat(), "skipped": skipped}
+
+
+def gate(folds: Sequence[dict[str, Any]], placebo: dict[str, Any], baseline: dict[str, Any],
+         min_gain: float) -> str | None:
     """Why the model may not be adopted; None if it may."""
     newest = folds[-1]
     if not newest["interval"][0] > 0:
@@ -255,6 +301,10 @@ def gate(folds: Sequence[dict[str, Any]], placebo: dict[str, Any]) -> str | None
     if placebo["interval"][0] > 0:
         return (f"a model of shuffled labels beats the formula on {placebo['test']}, 95 % "
                 f"interval {placebo['interval']}: the evaluation is not sound")
+    if baseline.get("bundle") is not None and baseline["gain"] < min_gain:
+        return (f"on {baseline['test']} it gains {baseline['gain']} over {baseline['bundle']}, "
+                f"which G would use without it: less than ltr.auto.min_gain_over_bundle "
+                f"{min_gain}")
     return None
 
 
@@ -294,11 +344,13 @@ def _train(cfg: Config, golden_day: date) -> dict[str, Any]:
     newest = batches[-1]
     earlier = {kw for b in batches[:-1] for kw in b.keywords}
     out["repeated_keywords"] = sum(kw in earlier for kw in newest.keywords)
-    first = max(1, len(batches) - a.folds)
-    out["folds"] = [_fold(cfg, batches[:k], batches[k], recipe.host_cap, a.seeds)
-                    for k in range(first, len(batches))]
-    out["placebo"] = _fold(cfg, batches[:-1], newest, recipe.host_cap, 1, _shuffled(0))
-    why = gate(out["folds"], out["placebo"])
+    out["folds"], model = [], {}
+    for k in range(max(1, len(batches) - a.folds), len(batches)):
+        fold, model = _fold(cfg, batches[:k], batches[k], recipe.host_cap, a.seeds)
+        out["folds"].append(fold)
+    out["placebo"], _ = _fold(cfg, batches[:-1], newest, recipe.host_cap, 1, _shuffled(0))
+    out["baseline"] = _baseline(cfg, newest, model)
+    why = gate(out["folds"], out["placebo"], out["baseline"], a.min_gain_over_bundle)
     if why is not None:
         return {**out, "why": why}
     boosters = fit(cfg, batches, a.seeds)

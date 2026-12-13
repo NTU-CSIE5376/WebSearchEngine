@@ -108,6 +108,8 @@ def test_base_config_loads(base_cfg):
     ("[ltr.auto]\nmin_batches = 1\n", "min_batches must be >= 2"),
     ("[ltr.auto]\nseeds = 0\n", "folds, seeds and trees must be >= 1"),
     ("[ltr.auto]\nbootstrap = 10\n", "bootstrap must be >= 100"),
+    ("[ltr.auto]\nmin_gain_over_bundle = 1.0\n", r"min_gain_over_bundle must be in \(-1, 1\)"),
+    ("[ltr.auto]\nmin_gain_over_bundle = -1.0\n", r"min_gain_over_bundle must be in \(-1, 1\)"),
     ("[ltr.auto.params]\nobjective = 'regression'\n", "objective must be lambdarank"),
     ("[ltr.auto.params]\nnthread = 2\n", "must not set threads or the seed"),
     ("[ltr.auto.params]\nseed = 2\n", "must not set threads or the seed"),
