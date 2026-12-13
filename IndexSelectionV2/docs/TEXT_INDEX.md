@@ -23,6 +23,8 @@ metric does not search this index; [the rank job](#the-rank-job) writes its rank
 | `text-index-crawlerdb-text [--text-root DIR]` | reads crawlerdb's title and anchor text of the listed docs without text into `crawlerdb_text_root`, with its pull record `_PULL.json`, for the next build; read-only on crawlerdb. The rank job runs it before each G-1 build; by hand it is a repair |
 | `text-index-eval --batch N` | searches each golden keyword of batch N on the alias and reports Recall@10 against its golden URLs |
 | `rank --loop \| --once \| --dry-run [--golden-day G]` | the rank job below: on G-1 pulls crawlerdb text for the live list and builds the index from it; on G writes a shadow count, then G's rank rate into metricdb |
+| `ltr-train --golden-day G` | trains, gates and maybe adopts G's re-ranking bundle now, as the rank job does before G with `ltr.auto`; writes `work/ltr/auto/<G>.json` |
+| `ltr-backfill --golden-day G` | saves a done G's candidates on the index it was measured on, for `ltr-train`, if they cannot hold G's answers; for a G ranked before the job saved them |
 
 Local engine: `OS_HEAP=3g docker compose -f deploy/compose.opensearch.yaml up -d --build`.
 
@@ -330,6 +332,47 @@ same day.
        scorer, the job keeps it whatever the config says: also delete that file, but
        only while `<G>.snapshot.json` does not exist. A snapshot means the write began,
        and it must keep its ranking.
+- **A new bundle before each G** (`isel.ltrtrain`, `[ltr.auto]`; off by default). While
+  the re-ranking runs, the job saves G's candidates once, in `work/ltr/rows/<G>.parquet`:
+  every keyword's pages on G's pinned index with their BM25, list rank and inlinks, the
+  formula's top 10, and when the batch was created, the index built and its list cut.
+  All bundles of G score these rows, and a process that died after the collection reads
+  them again. From `ltr.auto.train_start` on G-`train_days_before` until G-1's
+  `rank.pull_start`, a tick trains G's bundle on the rows of every done G before it, and
+  writes the decision to `work/ltr/auto/<G>.json`. G then tries that bundle before
+  `ltr.bundles`; the record's `ltr.auto` says which one it was and why.
+  - *No answer of a batch in its own training rows.* Each refresh trains the list on
+    every golden batch created before its snapshot, so a batch's golden URLs rise in the
+    list rank of every later list. A batch's rows are used only if the decision can show:
+
+    | Leak | Rule |
+    |---|---|
+    | list rank (`lp`, `fb`) | collected on the index the job measured the batch on, whose list was cut before the batch was created |
+    | title and body | that index's build started before the batch was created |
+    | inlinks | from an export that started before the batch was created; else none |
+    | golden history | only batches created before the batch (`ltr.history_before`) |
+    | tuning | settings fixed in `ltr.auto`; the test batch only gates |
+
+    Rows the job saved while it ranked G meet all of them; the training checks them
+    again and leaves out a batch that fails, with the reason. A batch two golden days
+    measured counts once. The bundle for G holds the history of the batches created
+    before G, and it is refused for a G whose batch it learned from or that began before
+    it was trained.
+  - *The gate.* Each of the `ltr.auto.folds` newest batches is ranked by a model trained
+    on the batches before it, with the rank job's own counting. A bundle is adopted only
+    if the newest fold beats the formula with a keyword-bootstrap 95 % interval above 0,
+    the folds' mean gain is not negative, and a model of labels shuffled within each
+    keyword does not beat the formula by the same test. Then it is trained on every
+    usable batch. Fewer than `ltr.auto.min_batches` usable batches adopt nothing.
+  - *Failures* adopt nothing: G uses `ltr.bundles` and the formula as before, and an
+    alert says why. An error is written as the decision, so no tick retries it; delete
+    the decision, or run `ltr-train`, to train again. A training uses no attempt of G.
+  - *Inlinks.* Each refresh cycle deletes the export, so a backfill rarely finds one
+    from before its batch. `ltr.auto.features = "hist"` trains without them; "links"
+    leaves out every batch without inlinks.
+  - *First batches.* Only a G whose pinned index still exists can be backfilled. Dec 8's
+    index (`isel-text-20261207t173855567372z`) can; Dec 1's was deleted, and every later
+    index was built after Dec 1 was created, so Dec 1 cannot be used.
 - **Snapshot.** Metric records no measurement id: a strategy rerun deletes a keyword's
   `metric_url` rows and inserts new ones (new ids, flags false, `shard_id` NULL), and a
   re-measure rewrites the flags in place. So before it ranks, the job needs:

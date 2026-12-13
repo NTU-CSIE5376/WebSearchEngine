@@ -98,6 +98,19 @@ def test_base_config_loads(base_cfg):
     ("[ltr]\ngive_up_h = -1.0\n", r"ltr\.give_up_h must be >= 0"),
     ("[ltr]\nmax_drift = 0.0\n", r"ltr\.max_drift must be > 0"),
     ("[ltr]\nnum_threads = 0\n", r"ltr\.num_threads must be > 0"),
+    # Only a re-ranking collects the rows the training learns from.
+    ("[ltr.auto]\nenabled = true\n", r"ltr\.auto\.enabled needs ltr\.mode shadow or on"),
+    ("[ltr.auto]\nfeatures = 'all'\n", r"ltr\.auto\.features must be one of"),
+    ("[ltr.auto]\ntrain_days_before = 0\n", "train_days_before must be >= 1"),
+    # G-1 at 15:00 is rank.pull_start: the training must be over by then.
+    ("[ltr.auto]\ntrain_start = '15:00'\n", "must train before G-1's rank.pull_start"),
+    ("[ltr.auto]\ntrain_start = '3am'\n", "HH:MM"),
+    ("[ltr.auto]\nmin_batches = 1\n", "min_batches must be >= 2"),
+    ("[ltr.auto]\nseeds = 0\n", "folds, seeds and trees must be >= 1"),
+    ("[ltr.auto]\nbootstrap = 10\n", "bootstrap must be >= 100"),
+    ("[ltr.auto.params]\nobjective = 'regression'\n", "objective must be lambdarank"),
+    ("[ltr.auto.params]\nnthread = 2\n", "must not set threads or the seed"),
+    ("[ltr.auto.params]\nseed = 2\n", "must not set threads or the seed"),
     ("[delta]\nday_offset = 0\n", r"delta\.day_offset must be >= 1"),
     ("[delta]\nscan_start = '14:30'\n", "scan_start must come before"),
     # The rank job pulls the live list's crawlerdb text from 15:00 on G-1.

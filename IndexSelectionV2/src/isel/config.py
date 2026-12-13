@@ -323,6 +323,22 @@ class TextIndexCfg:
 
 
 @dataclass(frozen=True)
+class LtrAutoCfg:
+    """`isel ltr-train`: a bundle for the next G, from the batches the job ranked."""
+
+    enabled: bool                # the rank job trains before each G
+    features: str                # LTR_AUTO_FEATURES
+    train_days_before: int       # it trains from G minus this many days ...
+    train_start: str             # ... at this time, until G-1's rank.pull_start
+    min_batches: int             # usable batches before a model may be adopted
+    folds: int                   # newest batches each tested once on the ones before
+    seeds: int                   # models per bundle, summed
+    trees: int
+    bootstrap: int               # keyword resamples of the gate's interval
+    params: dict[str, int | float | str | bool]    # passed to lightgbm.train as-is
+
+
+@dataclass(frozen=True)
 class LtrCfg:
     """The learned re-ranking in `isel rank` (`isel.ltr`)."""
 
@@ -331,6 +347,7 @@ class LtrCfg:
     give_up_h: float
     max_drift: float
     num_threads: int
+    auto: LtrAutoCfg
 
 
 @dataclass(frozen=True)
@@ -384,6 +401,7 @@ PRIOR_SCORE_MODES = ("total", "multiply")
 # off: the loop idles; dry_run: it writes a run under work/delta only; publish: it swaps.
 DELTA_MODES = ("off", "dry_run", "publish")
 LTR_MODES = ("off", "shadow", "on")
+LTR_AUTO_FEATURES = ("hist", "links")    # without, with the export's inlinks
 LTR_BUNDLE_RE = re.compile(r"\d{8}-[0-9a-f]{12}")
 # OpenSearch index names are lowercase; the physical indices add "-<utc id>".
 INDEX_ALIAS_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
@@ -687,6 +705,20 @@ def _validate_ltr(cfg: Config, need: Any) -> None:
     need(r.give_up_h >= 0, "ltr.give_up_h must be >= 0")
     need(r.max_drift > 0, "ltr.max_drift must be > 0")
     need(r.num_threads > 0, "ltr.num_threads must be > 0")
+    a = r.auto
+    need(not a.enabled or r.mode != "off",
+         "ltr.auto.enabled needs ltr.mode shadow or on: only a re-ranking collects the rows")
+    need(a.features in LTR_AUTO_FEATURES, f"ltr.auto.features must be one of {LTR_AUTO_FEATURES}")
+    need(a.train_days_before >= 1, "ltr.auto.train_days_before must be >= 1")
+    train_from = a.train_days_before * 24 * 60 - hhmm_minutes(a.train_start)
+    need(train_from > 24 * 60 - hhmm_minutes(cfg.rank.pull_start),
+         "ltr.auto must train before G-1's rank.pull_start")
+    need(a.min_batches >= 2, "ltr.auto.min_batches must be >= 2: the gate tests on one of them")
+    need(min(a.folds, a.seeds, a.trees) >= 1, "ltr.auto.folds, seeds and trees must be >= 1")
+    need(a.bootstrap >= 100, "ltr.auto.bootstrap must be >= 100")
+    need(a.params.get("objective") == "lambdarank", "ltr.auto.params.objective must be lambdarank")
+    need(not set(a.params) & {"num_threads", "seed", *LGBM_THREAD_ALIASES},
+         "ltr.auto.params must not set threads or the seed: ltr.num_threads and the seeds do")
 
 
 def _validate_full(cfg: Config, need: Any) -> None:

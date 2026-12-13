@@ -14,6 +14,9 @@ Data shape:
 - `Tops` at `work/rank/<G>.tops.parquet`, only with `ltr.mode` shadow or on: each
   keyword's top k by the `text_index` formula and by the learned re-ranking (`isel.ltr`),
   and which of the two is official. Until the re-ranking ends it is a draft.
+- `ltr.Rows` at `work/ltr/rows/<G>.parquet`, with the re-ranking: every keyword's
+  candidates on G's pinned index, the formula's top k, and the facts `isel.ltrtrain`
+  checks before it learns from them (`ltr_rows`).
 
 G is every `guard.month_days` day: a batch day, which may or may not get a new list.
 On G-1 from `rank.pull_start` the job pulls crawlerdb's title and anchor text of the live
@@ -45,7 +48,9 @@ A later read that differs from the snapshot refuses G. Disc/Crawl/Index stay as 
 measured them: the crawler injects golden URLs after G.
 
 With the re-ranking on, a step before the shadow ranks the whole batch both ways and
-saves `Tops`; the shadow and the write read it. The formula runs first and is saved as a
+saves `Tops`; the shadow and the write read it. With `ltr.auto` it first tries the bundle
+`isel ltr-train` adopted for G, which a step before G-1's pull time trains on the rows
+of the earlier G (`TrainLtr`). The formula runs first and is saved as a
 draft, so a re-ranking that fails leaves the whole batch on the formula, never a mix, and
 uses up no attempt. An outage defers G until `ltr.give_up_h` after its guard window, and a
 bundle that `rank.max_attempts` processes died in is passed over. The step takes minutes,
@@ -90,12 +95,15 @@ from isel.schedule import golden_days, utc
 from isel.urlnorm import canonicalize, lookup_urls, md5_number_lower
 
 if TYPE_CHECKING:
+    from isel.ltr import Rows
     from isel.pg import ReadOnlySession
 
 log = logging.getLogger(__name__)
 
 # Under work_dir: `lock`, `<G>.json`, `<G>.snapshot.json`, `<G>.ranked.parquet`, `<G>.tops.parquet`
 RANK_DIR = "rank"
+LTR_ROWS_DIR = Path("ltr", "rows")      # under work_dir: `<G>.parquet`, see `ltr_rows`
+LTR_AUTO_DIR = Path("ltr", "auto")      # under work_dir: `<G>.json`, see `isel.ltrtrain`
 FORMULA = "formula"  # the scorer of `textindex.search`; the others are ltr bundle names
 # A golden day number recurs within 62 days (see isel.schedule).
 _MAX_GAP_DAYS = 62
@@ -413,8 +421,12 @@ class Ports:
     pin: Callable[[str, dict[str, Any]], bool]
     # deadline -> the pull's report; see `crawlerdbtext.run_pull`
     pull: Callable[[datetime], dict[str, Any]]
-    # (ltr bundle, physical index, keywords) -> top k per keyword, facts; see `ltr.rerank`
-    rerank: Callable[[str, str, Sequence[str]], tuple[dict[str, list[str]], dict[str, Any]]]
+    # (physical index, keywords, batch creation) -> their candidates; see `ltr.collect`
+    collect: Callable[[str, Sequence[str], datetime], Rows]
+    # (ltr bundle, candidates) -> top k per keyword, facts; see `ltr.rerank`
+    rerank: Callable[[str, Rows], tuple[dict[str, list[str]], dict[str, Any]]]
+    # golden day -> the decision `ltrtrain.train_next` wrote for it
+    train: Callable[[date], dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -431,6 +443,7 @@ class Evidence:
     text_run: str | None = None              # the live run the crawlerdb text was pulled for
     text_complete: bool = False              # that pull asked for every doc it wanted
     tops: Tops | None = None                 # saved by an earlier step of G
+    ltr_decided: bool = False                # `isel ltr-train` wrote G's decision
 
 
 def _midnight(day: date) -> datetime:
@@ -639,6 +652,11 @@ class Pin:
 
 
 @dataclass(frozen=True)
+class TrainLtr:
+    pass
+
+
+@dataclass(frozen=True)
 class RankBatch:
     pass
 
@@ -653,7 +671,7 @@ class MeasureWrite:
     pass
 
 
-Decision = Idle | Refuse | Pull | Build | Pin | RankBatch | Shadow | MeasureWrite
+Decision = Idle | Refuse | Pull | Build | Pin | TrainLtr | RankBatch | Shadow | MeasureWrite
 
 
 def pick_golden_day(now: datetime, cfg: Config) -> date:
@@ -672,12 +690,13 @@ def pick_golden_day(now: datetime, cfg: Config) -> date:
 def waiting(cfg: Config, now: datetime, record: RankRecord, scheduled: bool) -> Idle | None:
     """Idle if the record is final, or if a scheduled tick comes before G's pull time.
 
-    Before G's pull time a tick may still pre-pull (`prepulls`); `plan` decides.
+    Before G's pull time a tick may still pre-pull (`prepulls`) or train (`ltr.auto`);
+    `plan` decides.
     """
     if record.status in TERMINAL:
         return Idle(f"the record of {record.golden_day} is {record.status}")
     start = work_from(record.golden_day, cfg.rank)
-    if scheduled and utc(now) < start and not prepulls(cfg, now):
+    if scheduled and utc(now) < start and not (prepulls(cfg, now) or cfg.ltr.auto.enabled):
         return Idle(f"works from {start.isoformat()}")
     return None
 
@@ -685,12 +704,26 @@ def waiting(cfg: Config, now: datetime, record: RankRecord, scheduled: bool) -> 
 def scheduled_record(cfg: Config, now: datetime) -> RankRecord:
     """The record a scheduled tick works on: G's, or the next G's once G is final.
 
-    The next G's record takes only pre-pulls until its pull time (`plan`).
+    The next G's record takes only pre-pulls and the training until its pull time (`plan`).
     """
     record = read_record(cfg, pick_golden_day(now, cfg))
-    if record.status in TERMINAL and cfg.rank.prepull and pulls(cfg):
+    early = (cfg.rank.prepull and pulls(cfg)) or cfg.ltr.auto.enabled
+    if record.status in TERMINAL and early:
         return read_record(cfg, next_golden_day(record.golden_day, cfg))
     return record
+
+
+def train_from(golden_day: date, cfg: Config) -> datetime:
+    """When `isel ltr-train` may train G's bundle: after the last batch's golden rows."""
+    a = cfg.ltr.auto
+    return _day_at(golden_day - timedelta(days=a.train_days_before), a.train_start)
+
+
+def train_due(cfg: Config, now: datetime, record: RankRecord, ev: Evidence) -> bool:
+    """Before G-1's pull time, from `train_from`: G has no decision yet."""
+    return (cfg.ltr.auto.enabled and not ev.ltr_decided
+            and train_from(record.golden_day, cfg) <= utc(now) < work_from(record.golden_day,
+                                                                           cfg.rank))
 
 
 def batch_tags(cfg: Config, ev: Evidence) -> list[str]:
@@ -869,6 +902,8 @@ def plan(cfg: Config, now: datetime, record: RankRecord, ev: Evidence, *,
         return idle
     g, now = record.golden_day, utc(now)
     if scheduled and now < work_from(g, cfg.rank):
+        if train_due(cfg, now, record, ev):
+            return TrainLtr()
         if prepull_due(cfg, now, record, ev):
             return Pull()
         return Idle(f"works from {work_from(g, cfg.rank).isoformat()}")
@@ -1091,11 +1126,92 @@ def reranks(cfg: Config, ev: Evidence, pin: IndexBuild) -> bool:
     return cfg.ltr.mode != "off" and ev.snapshot is None and final_tops(ev, pin) is None
 
 
+def ltr_rows_path(cfg: Config, golden_day: date) -> Path:
+    return cfg.work_dir / LTR_ROWS_DIR / f"{golden_day.isoformat()}.parquet"
+
+
+def ltr_decision_path(cfg: Config, golden_day: date) -> Path:
+    return cfg.work_dir / LTR_AUTO_DIR / f"{golden_day.isoformat()}.json"
+
+
+def list_snapshot_at(cfg: Config, run: str | None) -> str | None:
+    """When the list of selection run `run` was cut: its model saw no later golden batch."""
+    if run is None:
+        return None
+    meta = read_json(cfg.work_dir / "full" / "selection" / f"run={run}" / "_MANIFEST.json")
+    return (meta or {}).get("snapshot_at")
+
+
+def ltr_rows(cfg: Config, golden_day: date, ev: Evidence, ports: Ports, index: str,
+             formula: Mapping[str, list[str]], clock: Clock, *, dry: bool = False) -> Rows:
+    """G's candidates on `index`, collected once and saved with where they came from.
+
+    Saved rows of the same index and keywords are read again: a process that died after
+    the collection does not collect again. The facts are the ones `ltrtrain.provenance`
+    needs to learn from G later, taken now while they hold: the batch's creation, the
+    build's start and the cut of the list it holds. The formula's top k goes with them.
+    """
+    from isel.ltr import read_rows, save_rows
+
+    path = ltr_rows_path(cfg, golden_day)
+    if path.exists():
+        try:
+            saved = read_rows(path)
+        except Exception:
+            log.exception("%s cannot be read; collecting again", path)
+        else:
+            if saved.fits(index, sorted(formula)):
+                return saved
+    assert ev.batch is not None, "a batch is ranked only with its rows"
+    build = next((b for b in ev.builds if b.index == index), None)
+    rows = ports.collect(index, sorted(formula), ev.batch.created_at)
+    rows = replace(rows, meta={
+        **rows.meta, "golden_day": golden_day.isoformat(), "batch_id": ev.batch.id,
+        "batch_created_at": ev.batch.created_at.isoformat(),
+        "index_started_at": build and build.started_at.isoformat(),
+        "prior_run": build and build.prior_run,
+        "list_snapshot_at": list_snapshot_at(cfg, build and build.prior_run),
+        "collected_at": clock().isoformat(), "formula": dict(formula)})
+    if not dry:
+        save_rows(path, rows)
+    return rows
+
+
+def auto_bundle(cfg: Config, golden_day: date, batch: Batch | None
+                ) -> tuple[str | None, dict[str, Any] | None]:
+    """The bundle `isel ltr-train` adopted for G if it may rank G, and the record's note.
+
+    It may not if it was trained on G's own batch or after G began.
+    """
+    if not cfg.ltr.auto.enabled:
+        return None, None
+    decision = read_json(ltr_decision_path(cfg, golden_day))
+    if decision is None:
+        return None, {"adopted": False, "why": f"no decision for {golden_day}"}
+    note = {k: decision.get(k) for k in ("adopted", "bundle", "why", "trained_on",
+                                         "trained_at")}
+    if not decision.get("adopted"):
+        return None, note
+    problems = []
+    if decision.get("golden_day") != golden_day.isoformat():
+        problems.append(f"the decision is for {decision.get('golden_day')}")
+    if datetime.fromisoformat(decision["trained_at"]) >= _midnight(golden_day):
+        problems.append(f"it was trained at {decision['trained_at']}, after G began")
+    if batch is not None and batch.id in decision["trained_on"]:
+        problems.append(f"it was trained on batch {batch.id}, the one G measures")
+    if problems:
+        return None, {**note, "refused": "; ".join(problems)}
+    return decision["bundle"], note
+
+
 def make_tops(cfg: Config, golden_day: date, ev: Evidence, ports: Ports, index: str,
               clock: Clock, *, dry: bool = False) -> Tops:
-    """Ranks G's rows by the formula, then by the first `ltr.bundles` entry that works.
+    """Ranks G's rows by the formula, then by the first bundle that works.
 
-    A bundle ranks the whole batch or none of it. An error of the formula raises, as
+    The bundles are the one `isel ltr-train` adopted for G (`auto_bundle`), then
+    `ltr.bundles`; all of them score the candidates collected once (`ltr_rows`), which
+    counts as part of the first bundle's re-ranking. A bundle ranks the whole batch or
+    none of it. An error of the formula raises, as
     without the re-ranking. An outage during a bundle raises too, so the tick defers,
     until `ltr.give_up_h` after G's guard window; then, like any other error, it passes to
     the next bundle and at last to the formula alone. The draft keeps the formula's
@@ -1118,14 +1234,19 @@ def make_tops(cfg: Config, golden_day: date, ev: Evidence, ports: Ports, index: 
     failed: dict[str, str] = {}
     give_up = measure_from(golden_day, cfg) + timedelta(hours=cfg.ltr.give_up_h)
     official, ranked, facts = FORMULA, draft.ranked, {}
-    for bundle in cfg.ltr.bundles:
+    auto, note = auto_bundle(cfg, golden_day, ev.batch)
+    rows = None
+    for bundle in [*([auto] if auto else []), *cfg.ltr.bundles]:
         died = draft.unfinished.get(bundle, 0)
         if died >= cfg.rank.max_attempts:
             failed[bundle] = f"{died} processes ended during its re-ranking"
             continue
         save(replace(draft, unfinished={**draft.unfinished, bundle: died + 1}))
         try:
-            top, facts = ports.rerank(bundle, index, keywords)
+            if rows is None:
+                rows = ltr_rows(cfg, golden_day, ev, ports, index, draft.ranked[FORMULA],
+                                clock, dry=dry).only(keywords)
+            top, facts = ports.rerank(bundle, rows)
             if set(top) != set(keywords):
                 raise RankError(f"{bundle} ranked {len(top)} of {len(keywords)} keywords")
         except Exception as exc:
@@ -1140,7 +1261,8 @@ def make_tops(cfg: Config, golden_day: date, ev: Evidence, ports: Ports, index: 
         ranked = {**draft.ranked, bundle: top}
         official = bundle if cfg.ltr.mode == "on" else FORMULA
         break
-    tops = Tops(index, ranked, official, facts={"official": official, "failed": failed, **facts})
+    tops = Tops(index, ranked, official, facts={
+        "official": official, "failed": failed, **({"auto": note} if note else {}), **facts})
     save(tops)
     return tops
 
@@ -1332,16 +1454,24 @@ def _step(cfg: Config, now: datetime, record: RankRecord, ports: Ports, clock: C
             return decision, record
 
 
-def _prepull_step(cfg: Config, now: datetime, record: RankRecord,
-                  ports: Ports) -> tuple[Decision, RankRecord]:
-    """A scheduled tick before G-1's pull time: a pre-pull, or idle.
+def _early_step(cfg: Config, now: datetime, record: RankRecord,
+                ports: Ports) -> tuple[Decision, RankRecord]:
+    """A scheduled tick before G-1's pull time: G's training, a pre-pull, or idle.
 
-    It reads only the live run and the dataset's pull record: no index, pin or metricdb.
+    It reads only the live run, the dataset's pull record and whether G has a training
+    decision: no index, pin or metricdb. A training that does not adopt a model alerts.
     """
     text_run, text_complete = pulled(cfg)
     ev = Evidence(None, (), {}, ports.live_run(), (), text_run=text_run,
-                  text_complete=text_complete)
+                  text_complete=text_complete,
+                  ltr_decided=ltr_decision_path(cfg, record.golden_day).exists())
     decision = plan(cfg, now, record, ev, scheduled=True)
+    if isinstance(decision, TrainLtr):
+        out = ports.train(record.golden_day)
+        if not out.get("adopted"):
+            alert(cfg, "rank ltr-train", record.golden_day, "without a new model",
+                  why=out.get("why"))
+        return decision, record
     if isinstance(decision, Pull):
         return decision, _pull(cfg, now, record, ev, ports)
     return decision, record
@@ -1355,8 +1485,8 @@ def tick(cfg: Config, ports: Ports, clock: Clock = utcnow,
     reads no metricdb. Otherwise it builds, refuses, ranks, shadows or writes as `plan`
     says. A `transient` error defers to the next tick; any other exception counts an attempt,
     and at `rank.max_attempts` the record is `failed`. A scheduled tick before G-1's pull
-    time only pre-pulls (`_prepull_step`): its errors are logged and never count an
-    attempt, so days of pre-pull ticks cannot fail G before its build.
+    time only trains or pre-pulls (`_early_step`): its errors are logged and never count
+    an attempt, so days of early ticks cannot fail G before its build.
     """
     now = clock()
     scheduled = golden_day is None
@@ -1368,11 +1498,11 @@ def tick(cfg: Config, ports: Ports, clock: Clock = utcnow,
             decision: Decision | None = waiting(cfg, now, record, scheduled)
             if decision is None and scheduled and utc(now) < work_from(g, cfg.rank):
                 try:
-                    decision, record = _prepull_step(cfg, now, record, ports)
+                    decision, record = _early_step(cfg, now, record, ports)
                 except Exception as exc:
                     if not transient(exc):
-                        log.exception("pre-pull tick of %s failed", g)
-                    decision = Idle(f"pre-pull deferred: {_reason(exc)}")
+                        log.exception("early tick of %s failed", g)
+                    decision = Idle(f"early tick deferred: {_reason(exc)}")
                 _save(cfg, record)
             elif decision is None:
                 try:
@@ -1453,6 +1583,12 @@ def dry_run(cfg: Config, ports: Ports, clock: Clock = utcnow,
         out["prepull"] = {"golden_day": nxt.golden_day.isoformat(),
                           "work_from": work_from(nxt.golden_day, cfg.rank).isoformat(),
                           "due": prepull_due(cfg, now, nxt, pre), "pull": nxt.pull}
+        if cfg.ltr.auto.enabled:
+            decided = replace(pre, ltr_decided=ltr_decision_path(cfg, nxt.golden_day).exists())
+            out["ltr_train"] = {"golden_day": nxt.golden_day.isoformat(),
+                                "from": train_from(nxt.golden_day, cfg).isoformat(),
+                                "due": train_due(cfg, now, nxt, decided),
+                                "decision": read_json(ltr_decision_path(cfg, nxt.golden_day))}
     if ev.rows and pin is not None:
         tags, listed = batch_tags(cfg, ev), set(ev.listed or ())
 
@@ -1618,12 +1754,22 @@ def real_ports(cfg: Config) -> Iterator[Ports]:
     from isel import textindex
     from isel.crawlerdbtext import run_pull
 
-    def rerank(bundle: str, index: str,
-               keywords: Sequence[str]) -> tuple[dict[str, list[str]], dict[str, Any]]:
-        # Imported at its use: a tick opens the ports outside its error handling.
+    # Imported at their use: a tick opens the ports outside its error handling.
+    def collect(index: str, keywords: Sequence[str], created_at: datetime) -> Rows:
         from isel import ltr
 
-        return ltr.rerank(cfg, client, bundle, index, keywords)
+        recipe = ltr.load_bundle(cfg.work_dir / ltr.LTR_DIR, cfg.ltr.bundles[0]).recipe
+        return ltr.collect(cfg, client, recipe, index, keywords, created_at)
+
+    def rerank(bundle: str, rows: Rows) -> tuple[dict[str, list[str]], dict[str, Any]]:
+        from isel import ltr
+
+        return ltr.rerank(cfg, bundle, rows)
+
+    def train(golden_day: date) -> dict[str, Any]:
+        from isel import ltrtrain
+
+        return ltrtrain.train_next(cfg, golden_day)
 
     t = cfg.text_index
     client = textindex.OpenSearch(t.url, t.timeout_s, t.retries, t.backoff_s)
@@ -1636,6 +1782,6 @@ def real_ports(cfg: Config) -> Iterator[Ports]:
                     listed=lambda urls: read_listed(cfg, urls),
                     pin=lambda index, holder: textindex.pin(cfg, client, index, holder),
                     pull=lambda until: run_pull(cfg, Path(cfg.recrawl.text_root), until),
-                    rerank=rerank)
+                    collect=collect, rerank=rerank, train=train)
     finally:
         metric.close()

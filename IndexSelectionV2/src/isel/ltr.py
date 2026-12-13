@@ -12,13 +12,18 @@ Data shape:
   `history.parquet`. The name ends in the hash of `meta.json`, so a name in the config
   pins every byte of the bundle.
 
-`rerank` scores a whole batch. Each keyword's candidates are the union of the recipe's
-pools. Their features come from the hits (`text_features`), from the hosts that Google
-showed for past golden keywords (`History`) and from the crawl export's inlink counts
+- `Rows` at `work/ltr/rows/<G>.parquet`: every keyword's candidates on G's pinned index,
+  as G was ranked, with where they came from (`meta`). They are what `isel.ltrtrain`
+  learns from, so a model is trained on exactly the candidates it ranks.
+
+`collect` takes a whole batch's candidates once: each keyword's are the union of the
+recipe's pools, and the crawl export gives their inlinks. `rerank` scores them with one
+bundle. Their features come from the hits (`text_features`), from the hosts that Google
+showed for past golden keywords (`History`) and from the inlink counts
 (`link_features`). The models' scores are summed, and the host cap gives the top k.
 
-The training script calls the same feature functions on recorded candidates, so a feature
-has one definition. A batch whose features moved away from the training data is refused
+Training calls the same feature functions (`matrix`) on saved rows, so a feature has one
+definition. A batch whose features moved away from the training data is refused
 (`check_drift`): a broken input gives wrong scores, not an exception.
 """
 
@@ -31,7 +36,8 @@ import time
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -40,16 +46,17 @@ from urllib.parse import unquote, urlsplit
 import lightgbm as lgb
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from sklearn.feature_extraction.text import TfidfVectorizer
 
 from isel.config import Config, TextIndexCfg
-from isel.io import open_duckdb, read_json, sql_str
+from isel.io import open_duckdb, read_json, sql_str, write_parquet_atomic
 from isel.textindex import PRIOR_FIELD, OpenSearch, cap_hosts, msearch, query_body
 
 log = logging.getLogger(__name__)
 
-LTR_DIR = "ltr"                      # under work_dir: one directory per bundle
+LTR_DIR = "ltr"                      # under work_dir: a directory per bundle, rows/, auto/
 META, HISTORY = "meta.json", "history.parquet"
 ANALYZER = "text"                    # of the index's title, as in config/text_index/icu.json
 TITLE, BODY, URL_WORDS = "title", "body", "url_words"
@@ -73,6 +80,11 @@ FEATURES = (*TEXT_FEATURES, *HISTORY_FEATURES, *LINK_FEATURES)
 HISTORY_SCHEMA = pa.schema([
     ("query_id", pa.int64()), ("keyword", pa.string()), ("rank", pa.int32()),
     ("host", pa.string()), ("path", pa.string())])      # path: host/first path segment
+ROWS_SCHEMA = pa.schema([
+    ("keyword", pa.string()), ("id", pa.string()), ("url", pa.string()),
+    ("title", pa.string()), ("lang", pa.string()), ("prior", pa.float64()),
+    ("bm25", pa.list_(pa.float64())), ("first_pos", pa.int32()),
+    ("inlinks", pa.int64()), ("inlinks_external", pa.int64())])   # null: no export
 
 
 class LtrError(RuntimeError):
@@ -107,6 +119,12 @@ class Recipe:
     def from_json(cls, d: Mapping[str, Any]) -> Recipe:
         return cls(**{**d, "fields": tuple(d["fields"]), "ngrams": tuple(d["ngrams"]),
                       "pools": tuple(Pool(**p) for p in d["pools"])})
+
+
+def pools_of(recipe: Recipe) -> tuple[Any, ...]:
+    """The parts of a recipe that make the candidates: recipes equal in them share rows."""
+    return (recipe.fields, recipe.minimum_should_match, recipe.pools, recipe.pool_k,
+            recipe.score_digits, recipe.title_chars)
 
 
 @dataclass(frozen=True)
@@ -191,6 +209,17 @@ def history_rows(golden: pa.Table, last_batch: int) -> pa.Table:
         **{c: [r[c] for r in rows] for c in ("query_id", "keyword", "rank")},
         "host": [host for host, _ in places], "path": [path for _, path in places],
     }, schema=HISTORY_SCHEMA)
+
+
+def history_before(golden: pa.Table, before: datetime) -> tuple[pa.Table, int]:
+    """History rows of the golden batches created before `before`, and the newest of them.
+
+    A batch's answers are known only once it is created: a history cut later holds them.
+    """
+    when = pa.scalar(before, golden.schema.field("batch_created_at").type)
+    older = golden.filter(pc.less(golden["batch_created_at"], when))
+    last = pc.max(older["batch_id"]).as_py() or 0
+    return history_rows(older, last), last
 
 
 class History:
@@ -329,6 +358,9 @@ def save_bundle(root: Path, day: str, recipe: Recipe, features: Sequence[str], x
         "models": len(boosters), "files": {n: _digest(data) for n, data in files.items()},
         "notes": dict(notes)}, indent=2, sort_keys=True).encode()
     name = f"{day}-{_digest(meta)[:12]}"
+    if (root / name).exists():           # the same training again: the same bytes
+        load_bundle(root, name)
+        return name
     (root / name).mkdir(parents=True)
     for file, data in {**files, META: meta}.items():
         (root / name / file).write_bytes(data)
@@ -369,6 +401,63 @@ def load_bundle(root: Path, name: str) -> Bundle:
 # ---------------------------------------------------------------- ranking a batch
 
 
+@dataclass(frozen=True)
+class Rows:
+    """Every keyword's candidates on one index: what a batch was ranked on.
+
+    `links` is None without a finished export that started before the batch was created:
+    a later one may know pages that the batch's answers led the crawler to.
+    """
+
+    recipe: Recipe
+    index: str
+    tokens: dict[str, list[str]]                  # every keyword, sorted -> its tokens
+    cands: dict[str, list[Candidate]]             # keyword -> its candidates, by doc id
+    links: dict[str, tuple[int, int]] | None      # url -> (all, external) inlinks
+    meta: dict[str, Any] = field(default_factory=dict)    # where they came from
+
+    def fits(self, index: str, keywords: Sequence[str]) -> bool:
+        return self.index == index and set(keywords) <= set(self.tokens)
+
+    def only(self, keywords: Sequence[str]) -> Rows:
+        """These keywords' rows, in sorted order."""
+        wanted = sorted(set(keywords))
+        return replace(self, tokens={kw: self.tokens[kw] for kw in wanted},
+                       cands={kw: self.cands[kw] for kw in wanted})
+
+
+def save_rows(path: Path, rows: Rows) -> None:
+    flat = [(kw, c) for kw, found in rows.cands.items() for c in found]
+
+    def inlinks(n: int) -> list[int | None]:
+        return [None if rows.links is None else rows.links.get(c.url, (0, 0))[n]
+                for _, c in flat]
+
+    table = pa.table({
+        "keyword": [kw for kw, _ in flat], "id": [c.id for _, c in flat],
+        "url": [c.url for _, c in flat], "title": [c.title for _, c in flat],
+        "lang": [c.lang for _, c in flat], "prior": [c.prior for _, c in flat],
+        "bm25": [list(c.bm25) for _, c in flat], "first_pos": [c.first_pos for _, c in flat],
+        "inlinks": inlinks(0), "inlinks_external": inlinks(1)}, schema=ROWS_SCHEMA)
+    head = {"recipe": asdict(rows.recipe), "index": rows.index, "tokens": rows.tokens,
+            "links": rows.links is not None, "meta": rows.meta}
+    write_parquet_atomic(table.replace_schema_metadata({"isel": json.dumps(head)}), path)
+
+
+def read_rows(path: Path) -> Rows:
+    table = pq.read_table(path)
+    head = json.loads(table.schema.metadata[b"isel"])
+    cands: dict[str, list[Candidate]] = {kw: [] for kw in head["tokens"]}
+    links: dict[str, tuple[int, int]] | None = {} if head["links"] else None
+    for r in table.to_pylist():
+        cands[r["keyword"]].append(Candidate(r["id"], r["url"], r["title"], r["lang"],
+                                             r["prior"], tuple(r["bm25"]), r["first_pos"]))
+        if links is not None:
+            links[r["url"]] = (r["inlinks"], r["inlinks_external"])
+    return Rows(Recipe.from_json(head["recipe"]), head["index"], head["tokens"], cands, links,
+                head["meta"])
+
+
 def pool_body(t: TextIndexCfg, recipe: Recipe, pool: Pool, keyword: str) -> dict[str, Any]:
     body = query_body(replace(
         t, query_type="best_fields", fields=list(recipe.fields), fetch_k=recipe.pool_k,
@@ -404,6 +493,78 @@ def candidates(client: OpenSearch, t: TextIndexCfg, recipe: Recipe, index: str,
         tuple(scores.get(i, 0.0) for scores in per_field), first.get(i)) for i in ids]
 
 
+def collect(cfg: Config, client: OpenSearch, recipe: Recipe, index: str,
+            keywords: Sequence[str], created_at: datetime) -> Rows:
+    """Every keyword's candidates on `index`, with inlinks from an export older than the batch.
+
+    `created_at` is the batch's creation. Without a finished export, or with a later one,
+    the rows have no inlinks: a bundle with link features then cannot rank them.
+
+    Raises:
+        LockBusy: If a refresh step holds the work lock.
+        TextIndexError: If a search fails.
+    """
+    started = time.monotonic()
+    tokens: dict[str, list[str]] = {}
+    cands: dict[str, list[Candidate]] = {}
+    for kw in sorted(set(keywords)):
+        tokens[kw], cands[kw] = candidates(client, cfg.text_index, recipe, index, kw)
+    links, export = None, None
+    try:
+        found, export = read_links(cfg, [c.url for found in cands.values() for c in found])
+    except LtrError as exc:
+        log.warning("%s: candidates without inlinks: %s", index, exc)
+    else:
+        if datetime.fromisoformat(export) < created_at:
+            links = found
+        else:
+            log.warning("%s: candidates without inlinks: the export started at %s, after "
+                        "the batch was created at %s", index, export, created_at.isoformat())
+    return Rows(recipe, index, tokens, cands, links,
+                {"export_started_at": export, "collect_s": round(time.monotonic() - started)})
+
+
+def matrix(rows: Rows, recipe: Recipe, history: History, features: Sequence[str]
+           ) -> tuple[np.ndarray, list[list[tuple[str, str]]]]:
+    """`features` of every candidate, keyword after keyword, and each keyword's (id, url).
+
+    Raises:
+        LtrError: If a link feature is asked of rows without inlinks.
+    """
+    pages = [[(c.id, c.url) for c in rows.cands[kw]] for kw in rows.tokens]
+    blocks = [np.empty((0, len(TEXT_FEATURES) + len(HISTORY_FEATURES)), np.float32)]
+    for kw, tokens in rows.tokens.items():
+        if rows.cands[kw]:
+            blocks.append(np.hstack([text_features(recipe, kw, tokens, rows.cands[kw]),
+                                     history.features(kw, rows.cands[kw])]))
+    x, names = np.vstack(blocks), (*TEXT_FEATURES, *HISTORY_FEATURES)
+    if set(features) & set(LINK_FEATURES):
+        if rows.links is None:
+            raise LtrError(f"the candidates on {rows.index} have no inlinks from an export "
+                           "older than the batch")
+        urls = [url for found in pages for _, url in found]
+        x, names = np.hstack([x, link_features(rows.links, urls)]), FEATURES
+    return x[:, [names.index(f) for f in features]], pages
+
+
+def predict(boosters: Sequence[lgb.Booster], x: np.ndarray, threads: int) -> np.ndarray:
+    """The models' summed raw scores."""
+    return np.sum([b.predict(x, raw_score=True, num_threads=threads) for b in boosters], axis=0)
+
+
+def rank_pages(pages: Sequence[Sequence[tuple[str, str]]], scores: np.ndarray, host_cap: int,
+               k: int) -> list[list[str]]:
+    """Each keyword's top k doc ids: best score first, equal scores by doc id, host cap."""
+    out, start = [], 0
+    for found in pages:
+        own = scores[start:start + len(found)]
+        start += len(found)
+        order = sorted(range(len(found)), key=lambda n: (-own[n], int(found[n][0])))
+        out.append(cap_hosts([{"_id": found[n][0], "_source": {"url": found[n][1]}}
+                              for n in order], host_cap, k))
+    return out
+
+
 def check_drift(bundle: Bundle, x: np.ndarray, limit: float) -> dict[str, Any]:
     """The feature whose batch mean moved most, in training standard deviations.
 
@@ -419,44 +580,26 @@ def check_drift(bundle: Bundle, x: np.ndarray, limit: float) -> dict[str, Any]:
     return out
 
 
-def rerank(cfg: Config, client: OpenSearch, name: str, index: str,
-           keywords: Sequence[str]) -> tuple[dict[str, list[str]], dict[str, Any]]:
-    """Every keyword's top k doc ids by bundle `name` on `index`, and facts for the record.
+def rerank(cfg: Config, name: str, rows: Rows) -> tuple[dict[str, list[str]], dict[str, Any]]:
+    """Every keyword's top k doc ids by bundle `name`, and facts for the record.
 
     Raises:
-        LtrError: If the bundle, the export or the features cannot be used.
-        LockBusy: If a refresh step holds the work lock while the export is needed.
-        TextIndexError: If a search fails.
+        LtrError: If the bundle cannot rank these rows.
     """
     started = time.monotonic()
     bundle = load_bundle(cfg.work_dir / LTR_DIR, name)
-    pages: list[list[tuple[str, str]]] = []      # per keyword: (id, url) of each candidate
-    blocks = [np.empty((0, len(TEXT_FEATURES) + len(HISTORY_FEATURES)), np.float32)]
-    for kw in keywords:
-        tokens, cands = candidates(client, cfg.text_index, bundle.recipe, index, kw)
-        pages.append([(c.id, c.url) for c in cands])
-        if cands:
-            blocks.append(np.hstack([text_features(bundle.recipe, kw, tokens, cands),
-                                     bundle.history.features(kw, cands)]))
-    x, names = np.vstack(blocks), (*TEXT_FEATURES, *HISTORY_FEATURES)
+    if pools_of(bundle.recipe) != pools_of(rows.recipe):
+        raise LtrError(f"bundle {name} was trained on other candidates than the ones collected")
+    x, pages = matrix(rows, bundle.recipe, bundle.history, bundle.features)
     if not len(x):
-        raise LtrError(f"{index} has no candidates for any of {len(keywords)} keywords")
+        raise LtrError(f"{rows.index} has no candidates for any of {len(rows.tokens)} keywords")
     facts: dict[str, Any] = {"candidates": len(x)}
     if set(bundle.features) & set(LINK_FEATURES):
-        urls = [url for found in pages for _, url in found]
-        links, facts["export"] = read_links(cfg, urls)
-        x, names = np.hstack([x, link_features(links, urls)]), FEATURES
-    x = x[:, [names.index(f) for f in bundle.features]]
+        facts["export"] = rows.meta.get("export_started_at")
     facts["drift"] = check_drift(bundle, x, cfg.ltr.max_drift)
-    scores = np.sum([b.predict(x, raw_score=True, num_threads=cfg.ltr.num_threads)
-                     for b in bundle.boosters], axis=0)
-    tops, start = {}, 0
-    for kw, found in zip(keywords, pages, strict=True):
-        own = scores[start:start + len(found)]
-        start += len(found)
-        order = sorted(range(len(found)), key=lambda n: (-own[n], int(found[n][0])))
-        tops[kw] = cap_hosts([{"_id": found[n][0], "_source": {"url": found[n][1]}}
-                              for n in order], bundle.recipe.host_cap, cfg.text_index.k)
+    scores = predict(bundle.boosters, x, cfg.ltr.num_threads)
+    tops = dict(zip(rows.tokens, rank_pages(pages, scores, bundle.recipe.host_cap,
+                                            cfg.text_index.k), strict=True))
     facts["seconds"] = round(time.monotonic() - started)
-    log.info("%s ranked %d keywords: %s", name, len(keywords), facts)
+    log.info("%s ranked %d keywords: %s", name, len(rows.tokens), facts)
     return tops, facts

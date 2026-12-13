@@ -406,6 +406,32 @@ def cmd_rank(cfg: Config, args: argparse.Namespace) -> Any:
     return once()
 
 
+def cmd_ltr_train(cfg: Config, args: argparse.Namespace) -> Any:
+    from isel import ltrtrain, rankjob
+    from isel.io import file_lock
+
+    if not cfg.ltr.bundles:
+        raise SystemExit("ltr-train takes its recipe from ltr.bundles[0]; set ltr.bundles")
+    golden_day = date.fromisoformat(args.golden_day)
+    # The rank service trains under the same lock.
+    with file_lock(rankjob.rank_dir(cfg) / "lock"):
+        return ltrtrain.train_next(cfg, golden_day)
+
+
+def cmd_ltr_backfill(cfg: Config, args: argparse.Namespace) -> Any:
+    from isel import ltrtrain, rankjob
+    from isel.io import file_lock
+
+    if not cfg.ltr.bundles:
+        raise SystemExit("ltr-backfill collects by ltr.bundles[0]'s recipe; set ltr.bundles")
+    golden_day = date.fromisoformat(args.golden_day)
+    with file_lock(rankjob.rank_dir(cfg) / "lock"), rankjob.real_ports(cfg) as ports:
+        try:
+            return ltrtrain.backfill(cfg, ports, golden_day)
+        except ltrtrain.Unusable as exc:
+            raise SystemExit(f"ltr-backfill {golden_day}: {exc}") from exc
+
+
 def cmd_notify_test(cfg: Config, args: argparse.Namespace) -> Any:
     from isel.notify import send
 
@@ -524,6 +550,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="this golden day at any time and whoever activated the live run; "
                         "builds if G has no index of the live list. A done, refused or "
                         "failed record stays: delete work/rank/<G>.json to run it again")
+    p = sub.add_parser("ltr-train",
+                       help="train, gate and maybe adopt G's re-ranking bundle now, as the "
+                            "rank service does before G (ltr.auto); writes work/ltr/auto/<G>.json")
+    p.add_argument("--golden-day", metavar="YYYY-MM-DD", required=True)
+    p = sub.add_parser("ltr-backfill",
+                       help="save a done G's candidates on the index it was measured on, "
+                            "for ltr-train, if they cannot hold G's answers")
+    p.add_argument("--golden-day", metavar="YYYY-MM-DD", required=True)
     return parser
 
 
@@ -574,6 +608,9 @@ COMMANDS: dict[str, Command] = {
     "refresh": Command(cmd_refresh, work=False),
     # A loop service like the recrawl loops; its build reads only the live run.
     "rank": Command(cmd_rank, work=False),
+    # Like rank: golden.parquet is replaced whole; the export's reader locks it itself.
+    "ltr-train": Command(cmd_ltr_train, work=False),
+    "ltr-backfill": Command(cmd_ltr_backfill, work=False),
 }
 
 

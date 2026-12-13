@@ -11,7 +11,7 @@ import pytest
 from conftest import BASE, replace
 from opensearch_fakes import OpenSearchStub
 
-from isel import rankjob, textindex
+from isel import ltr, rankjob, textindex
 from isel.cli import main as cli_main
 from isel.config import load_config
 from isel.io import LockBusy, atomic_write_json, utc_id
@@ -83,6 +83,11 @@ LTR_TOP = {"alpha": ["https://b.com/y", "https://c.com/z", "https://a.com/x"],
 LTR_RANKED = {("head", "total"): 3, ("head", "a"): 1, ("head", "b"): 2,
               ("random", "total"): 0, ("random", "a"): 0, ("random", "b"): 0}
 LINKS, HIST = "20261112-0123456789ab", "20261112-ba9876543210"
+AUTO = "20261116-00000000aaaa"       # the bundle `isel ltr-train` adopts for G
+RECIPE = ltr.Recipe(fields=("title^2", "body"), minimum_should_match="2<75%",
+                    pools=(ltr.Pool(0.3, 4500),), pool_k=200, host_cap=3, score_digits=4,
+                    title_chars=300, lang_top=20, history_batch=21, ngrams=(2, 4),
+                    neighbours=50, min_similarity=0.1, script_pseudo=50.0)
 
 
 def _doc_id(url):
@@ -188,6 +193,10 @@ class World:
         self.reranks = []          # the bundle of each re-ranking
         self.rerank_errors = {}    # bundle -> the error it raises
         self.on_rerank = None
+        self.collects = []         # (index, keywords, batch creation) of each collection
+        self.trains = []           # the golden day of each training
+        self.train_error = None
+        self.decision = {"adopted": False, "why": "1 usable batches"}
         self.search_count = 0
         self.client = textindex.OpenSearch(stub.url, 5.0, 0, 0.0)
 
@@ -234,15 +243,28 @@ class World:
                      listed=lambda urls: {u for u in urls if u in self.listed},
                      pin=lambda index, holder: textindex.pin(self.cfg, self.client, index,
                                                              holder),
-                     pull=pull, rerank=self.rerank)
+                     pull=pull, collect=self.collect, rerank=self.rerank, train=self.train)
 
-    def rerank(self, bundle, index, keywords):
+    def collect(self, index, keywords, created_at):
+        self.collects.append((index, list(keywords), created_at))
+        return ltr.Rows(RECIPE, index, {kw: [kw] for kw in keywords},
+                        {kw: [] for kw in keywords}, None, {"export_started_at": None})
+
+    def rerank(self, bundle, rows):
         self.reranks.append(bundle)
         if self.on_rerank is not None:
             self.on_rerank()
         if bundle in self.rerank_errors:
             raise self.rerank_errors[bundle]
-        return {kw: [_doc_id(u) for u in LTR_TOP[kw]] for kw in keywords}, {"candidates": 9}
+        return {kw: [_doc_id(u) for u in LTR_TOP[kw]] for kw in rows.tokens}, {"candidates": 9}
+
+    def train(self, golden_day):
+        self.trains.append(golden_day)
+        if self.train_error is not None:
+            raise self.train_error
+        decision = {"golden_day": golden_day.isoformat(), **self.decision}
+        atomic_write_json(rankjob.ltr_decision_path(self.cfg, golden_day), decision)
+        return decision
 
     def tick(self, now, golden_day=None):
         clock = Clock(now)
@@ -1224,7 +1246,7 @@ def test_errors_in_prepull_ticks_never_fail_the_next_g(pulling):
     w.ports = lambda clock: dataclasses.replace(ports(clock), live_run=boom)
     for n in range(w.cfg.rank.max_attempts + 2):
         out = w.tick(FREE_DAY + timedelta(minutes=10 * n))
-        assert out["decision"] == "idle" and out["why"].startswith("pre-pull deferred")
+        assert out["decision"] == "idle" and out["why"].startswith("early tick deferred")
     record = w.record(NEXT_G)
     assert (record.status, record.attempts, record.pull) == (Status.PENDING, 0, None)
     # G-1 works as if nothing happened.
@@ -1239,7 +1261,7 @@ def test_a_prepull_that_cannot_run_defers_without_an_attempt(pulling):
     _done(w)
     w.pull_error = ReadWindowClosed("no lookup fits")
     out = w.tick(FREE_DAY)
-    assert out["decision"] == "idle" and out["why"].startswith("pre-pull deferred")
+    assert out["decision"] == "idle" and out["why"].startswith("early tick deferred")
     assert w.record(NEXT_G).attempts == 0 and w.record(NEXT_G).pull is None
 
 
@@ -1503,8 +1525,8 @@ def test_a_re_ranking_without_every_keyword_is_a_failure(ltr_world):
     def short(clock):
         real = ports(clock)
 
-        def rerank(bundle, index, keywords):
-            top, facts = real.rerank(bundle, index, keywords)
+        def rerank(bundle, rows):
+            top, facts = real.rerank(bundle, rows)
             return ({"alpha": top["alpha"]} if bundle == LINKS else top), facts
 
         return dataclasses.replace(real, rerank=rerank)
@@ -1558,6 +1580,131 @@ def test_a_keyword_back_after_a_bundle_ranked_without_it_is_ranked_again(ltr_wor
     record = w.record()
     assert (record.status, record.attempts) == (Status.DONE, 0)
     assert record.ltr["official"] == LINKS and w.ranked() == LTR_RANKED
+
+
+def _manifest(w, run=LIVE.label, snapshot_at="2026-11-14T02:15:00+00:00"):
+    atomic_write_json(w.cfg.work_dir / "full" / "selection" / f"run={run}" / "_MANIFEST.json",
+                      {"snapshot_at": snapshot_at})
+
+
+def test_the_re_ranking_saves_g_s_candidates_once_with_where_they_came_from(ltr_world):
+    w = ltr_world
+    _manifest(w)
+    w.rerank_errors = {LINKS: RuntimeError("the bundle is gone")}
+    w.tick(MEASURE)
+    assert w.record().ltr["official"] == HIST and w.reranks == [LINKS, HIST]
+    # One collection serves every bundle.
+    batch = w.metric.batches[-1]
+    assert w.collects == [(w.record().index, sorted(TOP), batch.created_at)]
+    rows = ltr.read_rows(rankjob.ltr_rows_path(w.cfg, G))
+    m = rows.meta
+    assert (m["golden_day"], m["batch_id"], m["batch_created_at"]) == (
+        G.isoformat(), 22, batch.created_at.isoformat())
+    assert m["index_started_at"] == (BUILD + timedelta(minutes=5)).isoformat()
+    assert (m["prior_run"], m["list_snapshot_at"]) == (LIVE.label, "2026-11-14T02:15:00+00:00")
+    assert m["formula"] == {kw: rankjob.read_tops(w.cfg, G).ranked[rankjob.FORMULA][kw]
+                            for kw in TOP}
+
+
+def test_saved_candidates_are_not_collected_again(ltr_world):
+    w = ltr_world
+    w.rerank_errors = {LINKS: LockBusy("a refresh step")}
+    w.tick(MEASURE)
+    w.rerank_errors = {}
+    w.tick(MEASURE + timedelta(minutes=10))
+    assert w.record().ltr["official"] == LINKS and len(w.collects) == 1
+
+
+def test_a_dry_run_saves_no_candidates(ltr_world):
+    w = ltr_world
+    dry_run(w.cfg, w.ports(Clock(MEASURE)), Clock(MEASURE))
+    assert len(w.collects) == 1 and not rankjob.ltr_rows_path(w.cfg, G).exists()
+
+
+def _auto(w, **decision):
+    w.cfg = replace(w.cfg, "ltr", auto=dataclasses.replace(w.cfg.ltr.auto, enabled=True))
+    if decision:
+        atomic_write_json(rankjob.ltr_decision_path(w.cfg, decision.pop("day", G)), {
+            "golden_day": G.isoformat(), "adopted": True, "bundle": AUTO, "why": None,
+            "trained_on": [20, 21], "trained_at": "2026-11-15T03:20:00+00:00", **decision})
+
+
+def test_the_bundle_adopted_for_g_ranks_it_first(ltr_world):
+    w = ltr_world
+    _auto(w, trained_on=[21])
+    w.tick(MEASURE)
+    record = w.record()
+    assert w.reranks == [AUTO] and record.ltr["official"] == AUTO and w.ranked() == LTR_RANKED
+    assert (record.ltr["auto"]["bundle"], record.ltr["auto"]["trained_on"]) == (AUTO, [21])
+
+
+@pytest.mark.parametrize(("decision", "refused"), [
+    ({"trained_on": [21, 22]}, "trained on batch 22, the one G measures"),
+    ({"trained_at": "2026-11-16T00:00:00+00:00"}, "after G began"),
+    ({"golden_day": "2026-11-01"}, "the decision is for 2026-11-01")])
+def test_an_adopted_bundle_that_could_know_g_is_passed_over(ltr_world, decision, refused):
+    w = ltr_world
+    _auto(w, **decision)
+    w.tick(MEASURE)
+    record = w.record()
+    assert w.reranks == [LINKS] and record.ltr["official"] == LINKS
+    assert refused in record.ltr["auto"]["refused"]
+
+
+def test_without_an_adopted_bundle_g_uses_the_config_s(ltr_world):
+    w = ltr_world
+    _auto(w, adopted=False, bundle=None, why="1 usable batches")
+    w.tick(MEASURE)
+    assert w.reranks == [LINKS] and w.record().ltr["auto"]["why"] == "1 usable batches"
+
+
+TRAIN = datetime(2026, 11, 30, 3, 0, tzinfo=UTC)          # NEXT_G-1 at ltr.auto.train_start
+
+
+def test_the_next_g_is_trained_once_between_its_train_start_and_pull_time(ltr_world):
+    w = ltr_world
+    _auto(w)
+    _done(w)
+    assert rankjob.train_from(NEXT_G, w.cfg) == TRAIN
+    assert w.tick(TRAIN - timedelta(minutes=1))["decision"] == "idle" and w.trains == []
+    out = w.tick(TRAIN)
+    assert (out["golden_day"], out["decision"]) == (NEXT_G.isoformat(), "trainltr")
+    assert w.trains == [NEXT_G] and w.metric.reads == 0
+    w.tick(TRAIN + timedelta(minutes=10))
+    w.tick(NEXT_PULL)
+    assert w.trains == [NEXT_G] and w.record(NEXT_G).attempts == 0
+
+
+def test_a_new_g_after_its_pull_time_is_not_trained(ltr_world):
+    w = ltr_world
+    _auto(w)
+    _done(w)
+    w.tick(NEXT_PULL)
+    assert w.trains == []
+
+
+def test_a_training_error_uses_no_attempt_and_one_without_a_model_alerts(ltr_world, monkeypatch):
+    w = ltr_world
+    _auto(w)
+    _done(w)
+    alerts = []
+    monkeypatch.setattr(rankjob, "alert", lambda *a, **k: alerts.append((a, k)))
+    w.train_error = ConnectionResetError("disk")
+    out = w.tick(TRAIN)
+    assert out["why"].startswith("early tick deferred") and w.record(NEXT_G).attempts == 0
+    w.train_error = None
+    w.tick(TRAIN + timedelta(minutes=10))
+    assert w.trains == [NEXT_G, NEXT_G] and alerts[0][1] == {"why": "1 usable batches"}
+
+
+def test_dry_run_reports_the_training_of_the_next_g(ltr_world):
+    w = ltr_world
+    _auto(w)
+    _done(w)
+    out = dry_run(w.cfg, w.ports(Clock(TRAIN)), Clock(TRAIN))
+    assert out["ltr_train"] == {"golden_day": NEXT_G.isoformat(), "from": TRAIN.isoformat(),
+                                "due": True, "decision": None}
+    assert w.trains == []
 
 
 def test_a_record_from_before_ltr_loads(world):
