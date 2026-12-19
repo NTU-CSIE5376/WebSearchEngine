@@ -8,6 +8,7 @@ each statement and rejects anything that is not a single read.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import re
@@ -535,12 +536,13 @@ class ReadOnlySession:
 
 def _open(cfg: Config, dsn_env: str, app_suffix: str, session: Mapping[str, str],
           connect_timeout_s: int, min_interval_s: float,
-          io_wait_types: Sequence[str] = ("IO",)) -> ReadOnlySession:
+          io_wait_types: Sequence[str] = ("IO",), guard: GuardCfg | None = None
+          ) -> ReadOnlySession:
     conn = connect(require_env(dsn_env), app_name=f"{cfg.run.app_name}_{app_suffix}",
                    session=session, connect_timeout_s=connect_timeout_s)
     read_only = ReadOnlySession(conn, Pacer(min_interval_s), timeout_s=timeout_seconds(session),
                                 io_wait_types=io_wait_types)
-    read_only.guard = ReadGuard(cfg.guard, read_only.io_waiters)
+    read_only.guard = ReadGuard(guard or cfg.guard, read_only.io_waiters)
     return read_only
 
 
@@ -552,10 +554,20 @@ def open_crawlerdb(cfg: Config, min_interval_s: float | None = None) -> ReadOnly
                  c.io_wait_types)
 
 
-def open_metricdb(cfg: Config) -> ReadOnlySession:
+def metricdb_guard(cfg: Config, *, golden_days: bool = True) -> GuardCfg:
+    """The read windows of metricdb; without `golden_days` only the hourly one.
+
+    The rank job reads and writes G's batch on G as soon as Metric has measured it, and
+    checks that itself; every other reader keeps the golden-day window.
+    """
+    return cfg.guard if golden_days else dataclasses.replace(cfg.guard, month_days=[])
+
+
+def open_metricdb(cfg: Config, *, golden_days: bool = True) -> ReadOnlySession:
     """Opens metricdb under the same read windows, so a golden pull never sees half a batch."""
     m = cfg.metricdb
-    return _open(cfg, m.dsn_env, "metric", m.session, m.connect_timeout_s, 0.0)
+    return _open(cfg, m.dsn_env, "metric", m.session, m.connect_timeout_s, 0.0,
+                 guard=metricdb_guard(cfg, golden_days=golden_days))
 
 
 def open_metricdb_writer(cfg: Config) -> psycopg.Connection:

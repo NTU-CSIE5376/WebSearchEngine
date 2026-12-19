@@ -57,6 +57,7 @@
 | Reading while the metric works | `ReadGuard` runs before every statement. A statement may not reach into the 1st and 16th 00:00–20:00 UTC or any hour's :58–:10, even at its full timeout. It pauses while more than `guard.max_io_waiters` other sessions wait on IO (median of 3 probes). A caller's deadline bounds both waits: the guard raises `ReadDeadline` rather than admit a statement that could end past it. |
 | Read load | `pull-full` reads one `yb_hash_code(url)` range per `COPY`, `full.hash_chunks` ranges per shard table (§4.1). All sessions share one budget of `full.max_mb_s` CSV bytes per second, to be set from a one-shard run on the cluster. |
 | Leaking credentials | DSNs come only from env variables or secret files (`pg.require_env`) and go straight to psycopg: no record, manifest or row holds one, and config holds only the variable names. An exception message is the one way a DSN could reach a file, so the rank job records only the exception class when its message `looks_like_credential`, and refresh records the class alone. Golden keywords and URLs are written as they are: "victoria secret" is data. |
+| The rank job on a golden day | Its metricdb reads and write keep only the hourly window (`metricdb_guard`): on G it waits for Metric by reading the coverage rows, and ranks the batch once every golden tag is measured. |
 
 **Full export.** `pull-full` opens `full.connections` sessions. Each takes whole shards
 from a shared queue and writes `full/export/shard=NNN/part-<lo>-<hi>.parquet`. Output is
@@ -519,6 +520,10 @@ A message names the service, the golden day, the state and, for refresh, the ste
 exception class. It never holds an exception's text, which can hold a DSN: read that in the
 service's log. A webhook that fails is logged (`alert not sent`) and changes nothing else.
 It is not sent again.
+
+Rank also says that G `still waits`, once for each reason, with the job's own reason
+text: before G's deadline (`measure_from`) for a reason that would refuse G, which a
+tick by hand may still fix, and from it while Metric has not measured all of G.
 
 Delta is the second alarm for a list that did not go live. It runs in its own container,
 and at `delta.scan_start` on G-1 it refuses a live list from another cycle. That includes a
