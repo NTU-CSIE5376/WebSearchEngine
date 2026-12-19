@@ -1723,6 +1723,21 @@ def test_the_bundle_adopted_for_g_ranks_it_first(ltr_world):
     assert (record.ltr["auto"]["bundle"], record.ltr["auto"]["trained_on"]) == (AUTO, [21])
 
 
+def test_an_adopted_bundle_ranks_g_as_soon_as_metric_has_measured(ltr_world):
+    # Hours before G's deadline: the bundle ranks G then, and G's candidates are saved
+    # for the next G's training.
+    w = ltr_world
+    _auto(w, trained_on=[21])
+    saved = _unmeasured(w)
+    assert w.tick(METRIC_DONE - timedelta(minutes=5))["decision"] == "idle"
+    assert w.reranks == [] and not rankjob.ltr_rows_path(w.cfg, G).exists()
+    w.metric.coverage = saved
+    assert w.tick(METRIC_DONE)["decision"] == "measurewrite"
+    record = w.record()
+    assert record.written_at == METRIC_DONE and record.ltr["official"] == AUTO
+    assert w.ranked() == LTR_RANKED and rankjob.ltr_rows_path(w.cfg, G).exists()
+
+
 @pytest.mark.parametrize(("decision", "refused"), [
     ({"trained_on": [21, 22]}, "trained on batch 22, the one G measures"),
     ({"trained_at": "2026-11-16T00:00:00+00:00"}, "after G began"),

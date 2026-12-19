@@ -418,10 +418,13 @@ same day.
     index (`keep_prev = false`), so Dec 15's build deletes Dec 8's
     (`isel-text-20261207t173855567372z`) unless a pin file without `golden_day` holds
     it: delete that pin once Dec 8 is backfilled. Dec 15 is ranked by code that saves no
-    rows: backfill it before the Dec 31 build deletes its index. The first training,
-    for Jan 1, then tests a model of Dec 8 on Dec 15; with no champion it is adopted if
-    it beats the formula. Do not change `ltr.auto` after reading a decision: that tunes
-    it on the test batch.
+    rows. Backfill both before Dec 31 03:00 UTC, Jan 1's `train_from`: the first
+    training, for Jan 1, then tests a model of Dec 8 on Dec 15; with no champion it is
+    adopted if it beats the formula. A training that finds fewer than two batches writes
+    a decision that adopts nothing, so F ranks Jan 1. Dec 15 must still be backfilled
+    before the Dec 31 17:30 build deletes its index, or Jan 16 trains on Dec 8 and Jan 1
+    only. Do not change `ltr.auto` after reading a decision: that tunes it on the test
+    batch.
   - *Switching it on.* The base config has `ltr.mode = "off"`, so tests and other hosts
     run without it. `config/text_index/host2.toml`, which only the text-index and rank
     services pass, sets `[ltr] mode = "on"`, `bundles` to F and `[ltr.auto] enabled =

@@ -18,6 +18,7 @@ from isel.urlnorm import canonicalize, md5_number_lower
 # Golden days and their batches; the next G is 12-16.
 DAYS = {date(2026, 11, 1): 20, date(2026, 11, 16): 21, date(2026, 12, 1): 22}
 NEXT = date(2026, 12, 16)
+TRAINED = datetime(2026, 12, 15, 3, tzinfo=UTC)    # NEXT-1 at ltr.auto.train_start
 KEYWORDS, PAGES = 60, 20
 
 
@@ -114,7 +115,8 @@ def _world(cfg, **only):
 
 def test_a_model_that_beats_the_formula_is_adopted_for_the_next_g(cfg):
     _world(cfg)
-    decision = ltrtrain.train_next(cfg, NEXT)
+    # Trained on the clock the job trains on: a wall clock past NEXT would refuse it.
+    decision = ltrtrain.train_next(cfg, NEXT, clock=lambda: TRAINED)
     assert decision["adopted"] and decision["why"] is None
     assert decision == read_json(rankjob.ltr_decision_path(cfg, NEXT))
     assert [b["used"] for b in decision["batches"]] == [True] * 3
