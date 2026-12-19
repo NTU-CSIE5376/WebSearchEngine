@@ -108,17 +108,20 @@ class FakeMetricDb:
             }
         self.is_ranked = {r.id: None for r in ROWS}
         self.reads = 0
+        self.batch_reads = 0       # reads of the batch and its rows, not the coverage
         self.writes = 0
         self.crash_after_commit = False
         self.write_error = None
 
     def batch_before(self, until):
         self.reads += 1
+        self.batch_reads += 1
         older = [b for b in self.batches if b.created_at < until]
         return max(older, key=lambda b: b.created_at) if older else None
 
     def batch_rows(self, batch_id):
         self.reads += 1
+        self.batch_reads += 1
         return list(self.rows.get(batch_id, []))
 
     def coverage_rows(self, table, first, last):
@@ -259,6 +262,14 @@ class World:
         return textindex.pins(self.cfg)
 
 
+def _unmeasured(world):
+    """Metric has not measured G yet: hides G's coverage rows and returns all of them."""
+    saved = world.metric.coverage
+    world.metric.coverage = {t: {d: r for d, r in rows.items() if d < G}
+                             for t, rows in saved.items()}
+    return saved
+
+
 @pytest.fixture
 def world(base_cfg, tmp_path, stub):
     cfg = replace(base_cfg, "run", work_dir=str(tmp_path))
@@ -325,6 +336,7 @@ AFTER_MIDNIGHT = datetime(2026, 11, 16, 3, 30, tzinfo=UTC)
 
 
 def test_a_build_that_failed_late_is_built_again_and_pinned_on_g(world):
+    _unmeasured(world)
     world.build_error = textindex.TextIndexError("isel-text-x holds 9 docs, expected 10")
     world.tick(BUILD)
     assert (world.record().status, world.record().attempts) == (Status.PENDING, 1)
@@ -337,6 +349,7 @@ def test_a_build_that_failed_late_is_built_again_and_pinned_on_g(world):
 
 
 def test_a_swap_during_the_build_is_built_again_before_build_latest(world):
+    _unmeasured(world)
     world.tick(BUILD)
     world.live = LiveRun("run-1115", datetime(2026, 11, 15, 21, 0, tzinfo=UTC))
     world.tick(SECOND_BUILD)
@@ -346,11 +359,18 @@ def test_a_swap_during_the_build_is_built_again_before_build_latest(world):
     assert world.record().index == world.builds[-1]
 
 
-def test_g_waits_for_its_guard_window_without_reading_metricdb(world):
+def test_g_waits_for_metric_reading_only_the_coverage_rows(world):
+    saved = _unmeasured(world)
     world.tick(BUILD)
-    out = world.tick(MEASURE - timedelta(minutes=1))
-    assert out["decision"] == "idle" and "measures from" in out["why"]
     assert world.metric.reads == 0
+    out = world.tick(MEASURE - timedelta(minutes=1))
+    assert out["decision"] == "idle" and "waiting for Metric to measure" in out["why"]
+    assert world.metric.batch_reads == 0 and world.metric.writes == 0
+    assert world.record().status is Status.PENDING and world.record().shadow_at is None
+    # Metric measures before its deadline: the next tick ranks G.
+    world.metric.coverage = saved
+    out = world.tick(MEASURE - timedelta(minutes=1))
+    assert out["decision"] == "measurewrite" and world.ranked() == RANKED
 
 
 def test_g_shadows_then_writes_only_the_rank_fields(world):
@@ -382,9 +402,7 @@ def test_g_shadows_then_writes_only_the_rank_fields(world):
 
 
 def test_the_shadow_is_written_before_metric_measures(world):
-    saved = world.metric.coverage
-    world.metric.coverage = {t: {d: r for d, r in rows.items() if d < G}
-                             for t, rows in saved.items()}
+    saved = _unmeasured(world)
     world.tick(BUILD)
     out = world.tick(MEASURE)
     assert out["decision"] == "idle" and "waiting for Metric's coverage rows" in out["why"]
@@ -396,6 +414,88 @@ def test_the_shadow_is_written_before_metric_measures(world):
     world.tick(MEASURE + timedelta(days=3))
     assert world.record().status is Status.DONE and world.ranked() == RANKED
     assert world.record().shadow_at == MEASURE
+
+
+# Metric measured both tags of G's batch at 07:50, as on Dec 15.
+METRIC_DONE = datetime(2026, 11, 16, 7, 50, tzinfo=UTC)
+
+
+def test_g_is_ranked_as_soon_as_metric_has_measured_every_tag(world, alerts):
+    saved = _unmeasured(world)
+    world.tick(BUILD)
+    out = world.tick(METRIC_DONE - timedelta(minutes=2))
+    assert out["decision"] == "idle" and world.metric.batch_reads == 0
+    world.metric.coverage = saved
+    out = world.tick(METRIC_DONE + timedelta(minutes=2))
+    assert out["decision"] == "measurewrite" and world.ranked() == RANKED
+    record = world.record()
+    assert record.status is Status.DONE and record.written_at == METRIC_DONE + timedelta(
+        minutes=2)
+    assert record.shadow == SHADOW and world.pins() == {} and alerts == []
+
+
+def test_a_batch_older_than_g_waits_instead_of_refusing_before_the_deadline(world):
+    # A re-measure of the last batch on G, before G's batch is created.
+    _old_batch(world)
+    world.tick(BUILD)
+    out = world.tick(METRIC_DONE)
+    assert out["decision"] == "idle" and "waiting for Metric" in out["why"]
+    assert world.record().status is Status.PENDING
+    out = world.tick(MEASURE)
+    assert out["decision"] == "refuse"
+    assert "the newest batch 21 was created on 2026-11-01" in world.record().reason
+
+
+def test_a_named_golden_day_waits_for_metric_before_the_deadline(world):
+    # A tick by hand before G's batch exists must not refuse G for good.
+    _old_batch(world)
+    world.tick(BUILD)
+    out = world.tick(METRIC_DONE, golden_day=G)
+    assert out["decision"] == "idle" and "waiting for Metric" in out["why"]
+    assert world.record().status is Status.PENDING and world.metric.writes == 0
+
+
+def test_a_tag_metric_has_not_measured_waits_without_reading_the_batch(world):
+    for team in ("total", "a", "b"):
+        world.metric.coverage[f"metric_headset_{team}"].pop(STAT_DATE["head"])
+    world.tick(BUILD)
+    out = world.tick(METRIC_DONE)
+    assert out["decision"] == "idle" and world.metric.batch_reads == 0
+    assert world.metric.writes == 0
+
+
+def test_counts_that_disagree_before_the_deadline_wait_for_metric(world, alerts):
+    # Head re-inserted rows random had counted: random's row is off until measured again.
+    _wrong_total(world)
+    world.tick(BUILD)
+    out = world.tick(METRIC_DONE)
+    assert out["decision"] == "idle" and "waiting for Metric to measure again" in out["why"]
+    assert world.record().status is Status.PENDING and world.metric.writes == 0
+    world.metric.coverage["metric_headset_b"][STAT_DATE["head"]]["total"] = 2
+    out = world.tick(METRIC_DONE + timedelta(minutes=30))
+    assert out["decision"] == "measurewrite" and world.ranked() == RANKED and alerts == []
+
+
+def test_counts_that_still_disagree_at_the_deadline_refuse(world):
+    _remeasured(world)
+    world.tick(BUILD)
+    assert world.tick(METRIC_DONE)["decision"] == "idle"
+    world.tick(MEASURE)
+    assert world.record().status is Status.REFUSED and world.metric.writes == 0
+
+
+def test_metric_late_past_the_deadline_warns_once(world, alerts):
+    saved = _unmeasured(world)
+    world.tick(BUILD)
+    world.tick(METRIC_DONE)
+    assert alerts == []
+    out = world.tick(MEASURE)
+    assert out["decision"] == "idle" and "waiting for Metric's coverage rows" in out["why"]
+    world.tick(MEASURE + timedelta(minutes=2))
+    assert len(alerts) == 1 and "golden day 2026-11-16 still waits" in alerts[0]
+    world.metric.coverage = saved
+    world.tick(MEASURE + timedelta(hours=1))
+    assert world.record().status is Status.DONE and len(alerts) == 1
 
 
 def test_g_keeps_its_index_after_the_next_build(world):
@@ -509,6 +609,39 @@ def test_refusals_write_nothing_and_stay_refused(world, alerts, break_it, reason
     assert not (world.cfg.work_dir / "rank" / "2026-11-16.ranked.parquet").exists()
     assert world.tick(MEASURE + timedelta(hours=1))["decision"] == "idle"
     assert len(alerts) == 1 and "isel rank: golden day 2026-11-16 ended refused" in alerts[0]
+
+
+@pytest.mark.parametrize("break_it, reason", [
+    (_late_activation, "it is not the list measured on G"),
+    (_no_live, "selectdb has no live run"),
+    (_no_index, "no index of run-1114 was built before 2026-11-16"),
+])
+def test_a_scheduled_tick_refuses_nothing_before_the_deadline(world, alerts, break_it, reason):
+    # A tick by hand may still fix these until the deadline, so they only warn before it.
+    if break_it is not _no_index:
+        world.put_index(BUILD + timedelta(minutes=5), LIVE.label)
+    break_it(world)
+    out = world.tick(METRIC_DONE)
+    assert out["decision"] == "idle" and reason in out["why"]
+    assert world.record().status is Status.PENDING
+    world.tick(METRIC_DONE + timedelta(minutes=5))
+    assert len(alerts) == 1 and "golden day 2026-11-16 still waits" in alerts[0]
+    assert reason in alerts[0]
+    assert world.tick(MEASURE)["decision"] == "refuse"
+    assert world.record().status is Status.REFUSED and reason in world.record().reason
+    assert len(alerts) == 2 and "ended refused" in alerts[1]
+    assert world.metric.writes == 0 and world.pins() == {}
+
+
+def test_a_missed_build_is_built_and_ranked_by_hand_before_the_deadline(world, alerts):
+    # Neither G-1 build left an index: the scheduled tick only warns, so one by hand can.
+    out = world.tick(METRIC_DONE)
+    assert out["decision"] == "idle" and len(alerts) == 1
+    out = world.tick(METRIC_DONE + timedelta(minutes=10), golden_day=G)
+    assert out["decision"] == "measurewrite" and world.ranked() == RANKED
+    record = world.record()
+    assert record.status is Status.DONE and record.index == world.builds[0]
+    assert len(alerts) == 1
 
 
 def _built(world):
@@ -688,21 +821,25 @@ def _replace_url(w, row_id, url):
                          for r in w.metric.rows[22]]
 
 
-def test_g_is_pinned_from_midnight_without_reading_metricdb(world):
+def test_g_is_pinned_from_midnight_without_reading_the_batch(world):
+    saved = _unmeasured(world)
     world.tick(BUILD)
     out = world.tick(datetime(2026, 11, 16, 0, 10, tzinfo=UTC))
-    assert out["decision"] == "idle" and "measures from" in out["why"]
-    assert set(world.pins()) == {world.builds[0]} and world.metric.reads == 0
+    assert out["decision"] == "idle" and "waiting for Metric" in out["why"]
+    assert set(world.pins()) == {world.builds[0]} and world.metric.batch_reads == 0
     assert world.pins()[world.builds[0]]["golden_day"] == G.isoformat()
     assert world.record().index == world.builds[0]
     # Done: the pin goes, so the next G's build may delete the index.
+    world.metric.coverage = saved
     world.tick(MEASURE)
     assert world.record().status is Status.DONE and world.pins() == {}
 
 
 def test_a_refusal_drops_the_pin(world):
+    saved = _unmeasured(world)
     world.tick(BUILD)
     world.tick(datetime(2026, 11, 16, 0, 10, tzinfo=UTC))
+    world.metric.coverage = saved
     _wrong_total(world)
     world.tick(MEASURE)
     assert world.record().status is Status.REFUSED and world.pins() == {}
