@@ -74,7 +74,7 @@ flowchart TD
 
 ## 7. Deploy and Rollback (Host1)
 
-Run from the WebSearchEngine clone on Host1. Avoid minute :00 of any hour, and 12:00–20:00 UTC on the 1st and 16th. While the course schedule runs (section 8), avoid 00:00–12:00 UTC on Dec 1, 8 and 15 instead, and follow section 8 first.
+Run from the WebSearchEngine clone on Host1. Avoid minute :00 of any hour, and 12:00–20:00 UTC on the 1st and 16th. While the course schedule runs (section 8), avoid 00:00–16:00 UTC on its golden days instead, and follow section 8 first.
 
 1. `git pull` to the commit to deploy.
 2. Write the key once: `metric.env` with one line `SERPAPI_KEY=<key>`, then `chmod 600 metric.env`.
@@ -97,23 +97,30 @@ Run from the WebSearchEngine clone on Host1. Avoid minute :00 of any hour, and 1
    docker rename metric-prev metric && docker start metric
    ```
 
-## 8. Course schedule (December 2026)
+## 8. Course schedule
 
-The course replaces the 1st/16th golden jobs with three batches, in Taiwan time:
+The course replaces the 1st/16th golden jobs with the batches `Metric/deploy/course/run_golden.py` lists in `DATES`, in Taiwan time:
 
 | Day | Phases |
 |---|---|
 | Dec 1 and Dec 15 | seed 08:05, Random 09:00 (1,000 keywords), Head 15:00 (1,000) |
 | Dec 8 | seed 08:05, Head 09:00 (950, shrinks to keep 2,010 credits for Dec 15) |
+| Jan 1 and Jan 16 | seed 08:05, Random 09:00 (1,000 keywords), Head 15:00 (1,000) |
 
-`Metric/deploy/course/run_golden.py` runs them. `Metric/deploy/crontab.course-202612` calls it every few minutes from 00:00 to 11:45 UTC on those days, and has no default `--create` job, so the default batches cannot run twice. The runner records each phase in `GOLDEN_COURSE_STATE` (`/data/metric-course` on the host, `/var/lib/golden-course` in the container). A replaced container therefore resumes where the old one stopped, and never repeats a phase that is `done`, `running` or `failed`.
+`Metric/deploy/crontab.course-202612` calls the runner every 5 minutes of every day, and has no default `--create` job, so the default batches cannot run twice. On a day not in `DATES` the runner ends before any request. The runner records each phase in `GOLDEN_COURSE_STATE` (`/data/metric-course` on the host, `/var/lib/golden-course` in the container), so a replaced container resumes where the old one stopped and never repeats a phase that is `done`. A phase that `failed`, or that is still `running` after its process died, runs again until it has started three times. Random and Head reuse the results they already stored, so a rerun searches only what is missing. A seed runs again only while it has created no batch.
+
+To change the schedule:
+
+1. Edit `DATES`. A batch must end on its Taiwan day: every phase starts between 08:00 and 23:00, which is 00:00–15:00 UTC on the same date. `run_golden.py --preview` checks this. `reserve_after` keys on the day of the month: day 1 keeps 2,010 credits for a later batch, and day 8 may shrink. Check it when a date moves.
+2. A new date must also be in IndexSelection's `guard.month_days` and `schedule.swap_freeze_days` (`IndexSelectionV2/docs/DESIGN.md` §11). It deploys before the new date's G−2 02:15 UTC; a time change needs nothing there.
+3. Build and replace the container as below, before the first changed phase.
 
 To switch to it:
 
 1. Create the state directory: `sudo mkdir -p /data/metric-course && sudo chmod 700 /data/metric-course`.
 2. If the old container already ran the course runner from `/root/golden-course-202612`, copy its state first: `docker cp metric:/root/golden-course-202612/. /tmp/course && sudo cp /tmp/course/*.json /data/metric-course/ 2>/dev/null; rm -rf /tmp/course`. Without a `<date>.json` file the runner starts that day from seed.
 3. Put `METRIC_CRONTAB=crontab.course-202612` in the `.env` file next to `docker-compose.yml`, so every later `docker compose` command keeps it.
-4. Build, then check without spending a search. The check fails unless the runner is the only golden job, the state directory is writable, and the runner prints the three days above:
+4. Build, then check without spending a search. The check fails unless the runner is the only golden job, with its measure in the same job, `flock` exists, the state directory is writable, and `DATES` is valid. It prints the schedule: read it against the plan.
    ```bash
    METRIC_TAG=$(git rev-parse --short HEAD) docker compose build metric
    METRIC_TAG=$(git rev-parse --short HEAD) docker compose run --rm metric \
@@ -121,8 +128,10 @@ To switch to it:
    ```
 5. Replace the container as in section 7, steps 4–5. `docker logs metric` lists the jobs supercronic loaded.
 
-To return to the default schedule after Dec 15, remove the `METRIC_CRONTAB` line, run the check (it then expects the two default golden jobs), and replace the container. Keep `/data/metric-course` as the record of the course batches.
+To return to the default schedule, remove the `METRIC_CRONTAB` line, run the check (it then expects the two default golden jobs), and replace the container. Keep `/data/metric-course` as the record of the course batches.
 
-The runner does not measure. `Metric/deploy/course/measure_golden.py`, in the same crontab at :20 and :50 from 00:20 to 15:50 UTC, measures each batch once after its last phase, both tags in one run: `crawler_all` for Random and Head on Dec 1 and 15, Head on Dec 8. Measuring Random before Head would leave Random's shared rows unmeasured, because Head reinserts the rows of keywords it shares with Random. It spends no search. It shares the runner's `run.lock` and writes `measure`, `measured_at` and `measured_tags` into the same `<date>.json`, so a replaced container does not measure again. The coverage rows of G (`stat_date` = G in UTC) therefore exist from about 08:30 UTC on Dec 1 and 15 and 02:30 UTC on Dec 8.
+The runner does not measure. `Metric/deploy/course/measure_golden.py` runs right after it in the same job, so it measures each batch in the tick its last phase ends, both tags in one run: `crawler_all` for Random and Head, or Head alone on a Head-only day. Measuring Random before Head would leave Random's shared rows unmeasured, because Head reinserts the rows of keywords it shares with Random. It spends no search. It shares the runner's `run.lock` and writes `measure`, `measured_at` and `measured_tags` into the same `<date>.json`, so a replaced container does not measure again. The coverage rows of G (`stat_date` = G in UTC) therefore exist about a minute after the last phase: about 07:30 UTC when Head starts at 15:00.
 
-Measure each batch only this once. IndexSelection's rank job reads G's rows from 16:00 UTC and saves them; a later re-measure rewrites them, and the rank job then refuses G. A failed measure is retried at the next tick; after three failures `measure` is `failed`. To rerun it by hand before 16:00 UTC, delete the `measure` and `measure_attempts` keys from `/data/metric-course/<date>.json` and let the next tick run, or run the same command as the crontab line.
+After the measure it copies metricdb to the dashboard (`migrate.py`) at once, and again once IndexSelection's rank job has written G's `ranked_num`, so neither number waits for the hourly copy. It records `dashboard_index_at` and `dashboard_rank_at`. Every copy, the hourly one included, holds `GOLDEN_COURSE_STATE/migrate.lock`, so two copies never replace the dashboard tables at once.
+
+Measure each batch only this once. IndexSelection's rank job ranks G as soon as both tags are measured and saves the rows; a later re-measure rewrites them, and the rank job then refuses G. A failed measure is retried at the next tick; after three failures `measure` is `failed`. To rerun it by hand before 16:00 UTC, delete the `measure` and `measure_attempts` keys from `/data/metric-course/<date>.json` and let the next tick run, or run the same command as the crontab line.
