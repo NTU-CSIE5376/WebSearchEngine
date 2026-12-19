@@ -193,13 +193,14 @@ def test_a_dry_run_scans_from_the_live_snapshot_and_writes_under_the_delta_dir(
 
 # ---------------------------------------------------------------- refusals
 
-DECEMBER = ROOT / "config" / "december-2026.toml"
 CUTOFF = datetime(2026, 12, 13, 3, tzinfo=UTC)       # the Dec 15 cycle starts 12-13 02:15
 
 
 @pytest.fixture
 def dec_cfg():
-    cfg = load_config([BASE, DECEMBER])
+    # December's golden days on the base schedule; the lane publishes.
+    cfg = replace(load_config([BASE]), "guard", month_days=[1, 8, 15])
+    cfg = replace(cfg, "schedule", swap_freeze_days=[1, 8, 15])
     return replace(cfg, "delta", mode="publish")
 
 

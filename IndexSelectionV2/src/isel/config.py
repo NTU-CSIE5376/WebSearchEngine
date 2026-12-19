@@ -774,6 +774,12 @@ def _validate_rank(cfg: Config, need: Any) -> None:
     # The job ranks every batch day; a refresh cycle's golden day is one of them.
     need(set(cfg.schedule.swap_freeze_days) <= set(cfg.guard.month_days),
          "guard.month_days must hold every schedule.swap_freeze_days day")
+    # The job pulls and builds G's index of the live list from G-1's pull_start, so the
+    # cycle must have swapped by then; minutes from G's midnight.
+    swap_by = hhmm_minutes(cfg.schedule.swap_freeze_window[0]) - cfg.refresh.swap_margin_min
+    need(swap_by <= hhmm_minutes(r.pull_start) - 24 * 60,
+         "refresh.swap_margin_min must put swap_by at or before rank.pull_start on G-1, "
+         "or G's index holds a list that is not the one measured")
     need(r.poll_s > 0, "rank.poll_s must be > 0")
     need(r.prepull_after_h >= 0, "rank.prepull_after_h must be >= 0")
     need(r.max_attempts >= 1, "rank.max_attempts must be >= 1")

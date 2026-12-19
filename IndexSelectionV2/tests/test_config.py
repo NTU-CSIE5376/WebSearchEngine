@@ -116,6 +116,10 @@ def test_base_config_loads(base_cfg):
     # 2 minutes is shorter than 5 swap retries x 30 s.
     ("[refresh]\nswap_margin_min = 2\n", "swap_margin_min must exceed"),
     ("[refresh]\nswap_margin_min = 3500\n", "no time between the cycle start and swap_by"),
+    # The old G 11:00 swap_by: after the rank job pulled and built G's index on G-1.
+    ("[refresh]\nswap_margin_min = 30\n", "swap_by at or before rank.pull_start"),
+    ("[schedule]\nswap_freeze_window = ['11:30', '16:00']\n",
+     "swap_by at or before rank.pull_start"),
     ("[refresh]\nstart_grace_min = 0\n", "start_grace_min must be > 0"),
     ("[refresh]\nsync_budget_min = 0\n", "sync_budget_min must be 1 to 1439"),
     ("[refresh]\nsync_budget_min = 1440\n", "sync_budget_min must be 1 to 1439"),
