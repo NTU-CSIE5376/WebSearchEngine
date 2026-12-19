@@ -9,7 +9,8 @@ app_name = "isel"                        # application_name prefix on every DB s
 [guard]                                  # checked before every crawlerdb and metricdb statement (UTC)
 month_days = [1, 16]                     # golden creation and measurement days; the
                                          # rank job ranks each one's batch
-month_window = ["00:00", "20:00"]
+month_window = ["00:00", "16:00"]        # Metric's course runner works on G's Taipei day,
+                                         # which ends at 16:00 UTC; the rank job's deadline
 hourly_window = [58, 10]                 # minutes; wraps past the hour. The metric hourly scan
                                          # ran :00-:07 (2026-10-11); statements end before :58
 max_io_waiters = 15                      # active backends waiting on IO; hourly scan hits 25-37
@@ -244,9 +245,9 @@ max_db_bytes = 200000000000              # refuse a load that would grow selectd
 est_bytes_per_row = 230                  # heap + primary key per selected URL
 verify_chunk = 10000                     # URLs per lookup, as in the official metric
 
-[schedule]                               # the metric reads the list right after creating a batch
+[schedule]                               # the metric reads the list from G's first phase
 swap_freeze_days = [1, 16]
-swap_freeze_window = ["11:30", "20:00"]  # random set at 12:00, head set at 18:00 UTC
+swap_freeze_window = ["00:00", "16:00"]  # seed 00:05, random 01:00, head 07:00 UTC in Dec
 
 [refresh]                                # `isel refresh --loop`: a new list for each golden day G
                                          # (a schedule.swap_freeze_days day); docs/DESIGN.md §11
@@ -257,8 +258,9 @@ start_grace_min = 720                    # a cycle clears the previous export on
                                          # start or restart keeps it and skips the cycle.
                                          # 720 leaves 33 h 45 min, ~27 h of read windows,
                                          # before the guard closes crawlerdb on G
-swap_margin_min = 30                     # swap_by = freeze start - this = G 11:00; above the
-                                         # swap retries (selectdb: 5 x 30 s)
+swap_margin_min = 540                    # swap_by = freeze start - this = G-1 15:00, when
+                                         # the rank job starts on G's list; above the swap
+                                         # retries (selectdb: 5 x 30 s)
 sync_budget_min = 120                    # recrawl-sync starts only this long before the
                                          # freeze; otherwise after the freeze ends
 max_attempts = 3                         # failures of one step before the cycle is `failed`

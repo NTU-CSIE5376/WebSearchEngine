@@ -235,10 +235,10 @@ same day.
     `done` record with `complete` false.
   A swap before `rank.build_start` changes the live run, so the job pulls again. A G
   that reads the list of the previous G, which the dataset already holds, does not
-  pull. In December 2026 refresh swaps by G-1 15:00 (`refresh.swap_margin_min`), so the
-  pull and the build see G's final list. The delta lane (`docs/DESIGN.md` §12) swaps on
+  pull. Refresh swaps by G-1 15:00 (`refresh.swap_margin_min`), so the pull and the
+  build see G's final list. The delta lane (`docs/DESIGN.md` §12) swaps on
   G-1 before `rank.pull_start`, so the pull and the build use its list, with the pages
-  first fetched after the snapshot. The December overlay only dry-runs the lane on Dec 7.
+  first fetched after the snapshot.
   `--golden-day` never pulls.
 - **Which index.** From G's midnight the job pins G's index: the newest build of the
   live list that started before G. The pin is a file, `work/text_index/pins/<index>.json`,
@@ -298,7 +298,7 @@ same day.
   - *Fixed with the bundles*: a bundle's candidates read `text_index.prior_scaling_factor`
     and `text_index.shards` from the config, and its list rank feature the index's
     `sel_prior` (`prior_scale`). Change none of them while `ltr.mode` is not "off".
-  - *Switching it on* (`config/december-2026.toml` for Dec 15):
+  - *Switching it on* (`config/text_index/host2.toml` since Dec 15):
     1. Copy each bundle directory of `ltr.bundles` into `work/ltr`, readable by the
        service's user (1014:1015 on Host2). A bundle that is missing or unreadable when
        G is ranked shows only in the record's `ltr.failed`. The Dec 15 bundles learned
@@ -378,13 +378,8 @@ same day.
 - **Config.** `isel rank` stops at once unless `text_index.prior_file = "live"`, as
   `config/text_index/host2.toml` sets it. The job owns the alias: on each G-1 it
   replaces whatever index the alias holds, a manual experiment's included; build an
-  experiment under another `text_index.alias`. December 2026
-  (`config/december-2026.toml`, batches and new lists on Dec 1, 8 and 15) comes through
-  `deploy/compose.december-2026.yaml`, which adds the overlay to the `rank` and
-  `refresh` entrypoints. Start `rank` with it before Nov 30 15:00 UTC, the Dec 1 pull and build:
-  `docker compose --env-file ~/isel/compose.env -f deploy/compose.compute.yaml -f
-  deploy/compose.december-2026.yaml --profile rank up -d rank`. Recreate `refresh` with it
-  only after the Dec 1 cycle, as DESIGN §11 says.
+  experiment under another `text_index.alias`. The golden days are
+  `guard.month_days`; DESIGN §11 says how to change them.
 - **State.** `work/rank/<G>.json` holds `pending`, `done`, `refused` or `failed`, the
   shadow counts, the written counts, the snapshot's sha256 and G-1's `pull` (`run`,
   `status`, the reason or the counts); `<G>.snapshot.json` the

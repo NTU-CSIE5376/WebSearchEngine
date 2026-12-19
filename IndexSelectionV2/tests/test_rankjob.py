@@ -31,11 +31,11 @@ from isel.rankjob import (
 )
 from isel.urlnorm import canonicalize, md5_number_lower
 
-DECEMBER = BASE.parent / "december-2026.toml"
+HOST2 = BASE.parent / "text_index" / "host2.toml"
 G = date(2026, 11, 16)
 PULL = datetime(2026, 11, 15, 15, 0, tzinfo=UTC)       # G-1 at rank.pull_start
 BUILD = datetime(2026, 11, 15, 17, 30, tzinfo=UTC)     # G-1 at rank.build_start
-MEASURE = datetime(2026, 11, 16, 20, 0, tzinfo=UTC)    # G's guard.month_window ends
+MEASURE = datetime(2026, 11, 16, 16, 0, tzinfo=UTC)    # G's guard.month_window ends
 LIVE = LiveRun("run-1114", datetime(2026, 11, 14, 4, 0, tzinfo=UTC))
 TOKEN = "AfmBOoqfCkB7Gr36L8FzV4ncwpCatQZRYNOjavRk_Qp1ZbjcmArzMmZw"
 
@@ -275,14 +275,14 @@ def test_g_is_picked_from_its_pull_start_on(base_cfg):
     assert pick_golden_day(datetime(2026, 11, 30, 14, 59, tzinfo=UTC), base_cfg) == G
 
 
-def test_december_ranks_every_batch_day(base_cfg):
-    cfg = load_config([BASE, DECEMBER])
-    dec8 = date(2026, 12, 8)
-    assert pick_golden_day(datetime(2026, 12, 7, 15, 0, tzinfo=UTC), cfg) == dec8
-    assert pick_golden_day(datetime(2026, 12, 7, 14, 59, tzinfo=UTC), cfg) == date(2026, 12, 1)
-    assert rankjob.measure_from(dec8, cfg) == datetime(2026, 12, 8, 16, tzinfo=UTC)
-    assert rankjob.next_golden_day(date(2026, 12, 1), cfg) == dec8
-    assert rankjob.next_golden_day(date(2026, 12, 15), cfg) == date(2027, 1, 1)
+def test_january_ranks_the_1st_and_16th_with_the_re_ranking_on_host2(base_cfg):
+    cfg = load_config([BASE, HOST2])
+    jan16 = date(2027, 1, 16)
+    assert pick_golden_day(datetime(2027, 1, 15, 15, 0, tzinfo=UTC), cfg) == jan16
+    assert pick_golden_day(datetime(2027, 1, 15, 14, 59, tzinfo=UTC), cfg) == date(2027, 1, 1)
+    assert rankjob.measure_from(jan16, cfg) == datetime(2027, 1, 16, 16, tzinfo=UTC)
+    assert rankjob.next_golden_day(date(2026, 12, 16), cfg) == date(2027, 1, 1)
+    assert rankjob.next_golden_day(date(2027, 1, 1), cfg) == jan16
     assert (cfg.ltr.mode, len(cfg.ltr.bundles)) == ("on", 2) and base_cfg.ltr.mode == "off"
 
 

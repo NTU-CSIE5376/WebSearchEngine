@@ -25,8 +25,8 @@ def t(text: str) -> datetime:
     ("2026-10-08 05:54", 300, "2026-10-08 06:10"),   # would run into :58
     ("2026-10-08 06:05", 60, "2026-10-08 06:10"),    # inside :58-:10
     ("2026-10-08 03:20", 300, "2026-10-08 03:20"),   # no daily window since 2026-10-11
-    ("2026-10-16 10:00", 60, "2026-10-16 20:10"),    # measurement day, then :58-:10
-    ("2026-10-15 23:58", 60, "2026-10-16 20:10"),    # chained hourly, day 16, hourly
+    ("2026-10-16 10:00", 60, "2026-10-16 16:10"),    # measurement day, then :58-:10
+    ("2026-10-15 23:58", 60, "2026-10-16 16:10"),    # chained hourly, day 16, hourly
     ("2026-10-02 10:20", 60, "2026-10-02 10:20"),    # day 2 is not a measurement day
 ])
 def test_next_allowed_start(base_cfg, start, duration_s, expected):
@@ -47,7 +47,7 @@ def test_a_statement_longer_than_the_hourly_gap_is_refused(base_cfg):
     ("2026-10-08 05:20", ("2026-10-08 05:58", "2026-10-08 06:10")),
     ("2026-10-08 06:00", ("2026-10-08 05:58", "2026-10-08 06:10")),   # in progress
     ("2026-10-08 02:56", ("2026-10-08 02:58", "2026-10-08 03:10")),   # only the hourly one
-    ("2026-10-16 10:00", ("2026-10-15 23:58", "2026-10-16 20:10")),   # chained on day 16
+    ("2026-10-16 10:00", ("2026-10-15 23:58", "2026-10-16 16:10")),   # chained on day 16
 ])
 def test_next_forbidden_window_merges_overlaps(base_cfg, now, expected):
     assert next_forbidden_window(t(now), base_cfg.guard) == (t(expected[0]), t(expected[1]))
