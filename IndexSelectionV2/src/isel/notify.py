@@ -57,3 +57,8 @@ def alert(cfg: Config, service: str, golden_day: date, status: str,
     detail = ", ".join(f"{name}: {value or 'none'}" for name, value in facts.items())
     return send(cfg, f"isel {service}: golden day {golden_day} ended {status}"
                      + (f" ({detail})" if detail else ""))
+
+
+def warn(cfg: Config, service: str, golden_day: date, what: str) -> bool:
+    """Says that `service` still waits on `golden_day` for `what`; pass no exception text."""
+    return send(cfg, f"isel {service}: golden day {golden_day} still waits: {what}")

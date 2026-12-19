@@ -196,11 +196,25 @@ same day.
   `rank.build_start` (17:30) it builds the index from the recrawl text of the live list,
   unless the newest build already holds that list and started in this window. No build
   starts after `rank.build_latest` (23:00). G pins a build that started before G and
-  ranks only from the end of G's guard window, so a 64M build (about 4.3 h) may end
+  ranks only once Metric has measured the batch, so a 64M build (about 4.3 h) may end
   after midnight. The window holds a second build: one after a build that failed or
   was killed with its container, and one after a swap that landed during the first
-  build. A second build from 23:00 ends around 03:20. Before G it reads no metricdb. From the end of G's guard window
-  (`guard.month_window`) the batch is complete; the job works on G until the next G's
+  build. A second build from 23:00 ends around 03:20. Before G it reads no metricdb.
+  On G every tick (`rank.poll_s`, 5 min) reads G's coverage rows, and nothing else,
+  until each golden tag has its row in every team's table: Metric commits a tag's flags
+  and its rows together, so the batch is measured, and the job ranks it at once (Dec 15:
+  Metric 07:51, so about 08:05 with the re-ranking instead of 16:24). The end of G's
+  guard window (`guard.month_window`, `measure_from`) is Metric's deadline. Before it a
+  batch that is not complete, not created on G or not consistent waits, and a scheduled
+  tick refuses nothing: any other refusal below waits too and warns once through
+  `[notify]`, so a tick by hand can still build a missed index. From the deadline every
+  check below is final, a batch of fewer tags (Dec 8 had head only) is ranked, and a
+  scheduled tick that still waits for Metric warns once. A tick by hand
+  (`--golden-day`) waits for Metric before the deadline too, so it cannot refuse G
+  before G's batch exists. The deadline assumes Metric's course runner, whose batch
+  ends on G's Taipei day; a schedule that measures after 16:00 UTC (the default
+  crontab's head set at 18:00) needs `guard.month_window` to end after it, or G is
+  ranked with the tags measured by 16:00. The job works on G until the next G's
   `rank.pull_start`, or until G's record is final.
 - **The pre-pull.** Once G's record is final, a scheduled tick works on the next G's
   record (`rank.prepull`). Until that G-1's `rank.pull_start` it only pulls: on a day
@@ -254,7 +268,7 @@ same day.
   mid-run changes nothing. A day without a new list, such as one whose refresh cycle
   ended `skipped_late`, gets a new build of the same list, which holds the text the
   recrawl fetched since the last one.
-- **Shadow.** Once the guard window ends the job counts G's batch itself and keeps the
+- **Shadow.** Before it ranks, the job counts G's batch itself and keeps the
   counts in the record: indexed as Metric reads it (a lookup URL in
   `selected_urls_current`), ranked on G's index. Shards are unknown then, so only the
   total. It writes nothing to metricdb.
@@ -281,7 +295,7 @@ same day.
     passes the whole batch to the next bundle, and at last to the formula. The reasons
     are in `ltr.failed`, and no attempt is used. A node that does not answer, a 429 or
     503, or a refresh step that holds the work lock defers G instead, until
-    `ltr.give_up_h` after the guard window. The formula's ranking is saved first, as a
+    `ltr.give_up_h` after G's `measure_from`. The formula's ranking is saved first, as a
     draft, so a deferred G does not search it again. The draft also counts the processes
     that died in a bundle (an OOM kill, a recreated container); after
     `rank.max_attempts` of them the bundle is passed over. A node that never answers
@@ -309,10 +323,10 @@ same day.
        and from G-2 02:15 a restart of refresh would stop the cycle that makes G's list.
     3. After the write, the record's `ltr` names the bundle that ranked G (`official`),
        the bundles that failed and why (`failed`), and the formula's counts
-       (`compared`). `rank --dry-run` re-ranks only a G with no snapshot yet, and
-       metricdb answers it only outside the guard window.
+       (`compared`). `rank --dry-run` re-ranks only a G with no snapshot yet; it reads
+       metricdb under the hourly window only.
     4. To switch it off for G, set `mode = "off"` and recreate rank again. That is
-       enough before G's `measure_from`. Once `<G>.tops.parquet` names its official
+       enough before Metric measures G. Once `<G>.tops.parquet` names its official
        scorer, the job keeps it whatever the config says: also delete that file, but
        only while `<G>.snapshot.json` does not exist. A snapshot means the write began,
        and it must keep its ranking.
@@ -363,13 +377,17 @@ same day.
   measured once, after its last phase: the December runner's head phase reinserts the
   rows of keywords it shares with random, so random's row must be measured after it
   too, or it waits. Metric's `measure_golden.py` (its course crontab) does this, both
-  tags together, before 16:00 UTC.
+  tags together, before G's `measure_from`.
 - **Refusals.** The job writes nothing, and records why, if the batch is missing, older
   than G or has no golden rows; if the live run was activated after G's freeze start;
   if no index of the live list was built before G; if a table holds several rows in the
   span; if a count or a row's `is_indexed` differs as above; or if the rows changed
-  since the snapshot. `ranked_rate` divides by the row's `total`. Until Metric writes a
-  row the job waits.
+  since the snapshot. Before G's `measure_from` a scheduled tick refuses nothing. A
+  check that Metric may still change waits: a batch older than G, a count or an
+  `is_indexed` that differs. Any other reason waits and warns once, so a tick by hand
+  can still build a missed index or rank over a later activation; at `measure_from` it
+  refuses. A tick by hand refuses at once. `ranked_rate` divides by the row's `total`.
+  Until Metric writes a row the job waits.
 - **Outages.** A lost database connection, an OpenSearch node that does not answer, a
   manual `text-index-build` holding the build lock, or a 404 from the pinned index
   defers to the next tick. While the pinned index is missing the job waits; it never

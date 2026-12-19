@@ -30,12 +30,17 @@ of the live list that started before G. The pin is a file under `text_index/pins
 that every build keeps, so a rebuild for the next G leaves the index; it goes when G
 is done or refused. Every search of G goes to that physical index, never the alias.
 
-From the end of G's guard window (`guard.month_window`, the batch is complete) the job
-writes a shadow count into the record: indexed from selectdb as Metric reads it, ranked
-on the pinned index. Once Metric has measured every row of the batch and its coverage
-rows match the rows and the live list exactly, the job saves the snapshot and ranks
-it. It writes only `metric_url.is_ranked` and the rows' `ranked_num` and `ranked_rate`,
-in one transaction that locks the rows and checks them against the snapshot first.
+On G a tick reads the coverage rows until Metric has measured every golden tag of the
+batch (`measured`), then ranks it at once. Metric's deadline is the end of G's guard
+window (`measure_from`): before it a batch that is not complete or not consistent waits,
+and a scheduled tick refuses nothing, but warns once of a reason only a tick by hand can
+fix. From it every check is final, a batch of fewer tags is ranked, and a scheduled tick
+that still waits for Metric warns once. Before ranking the job writes a shadow count
+into the record: indexed from selectdb as Metric reads it, ranked on the pinned index.
+Once Metric has measured every row of the batch and its coverage rows match the rows and
+the live list exactly, the job saves the snapshot and ranks it. It writes only
+`metric_url.is_ranked` and the rows' `ranked_num` and `ranked_rate`, in one transaction
+that locks the rows and checks them against the snapshot first.
 A later read that differs from the snapshot refuses G. Disc/Crawl/Index stay as Metric
 measured them: the crawler injects golden URLs after G.
 
@@ -80,7 +85,7 @@ from isel.io import (
     read_json,
     write_parquet_atomic,
 )
-from isel.notify import alert
+from isel.notify import alert, warn
 from isel.schedule import golden_days, utc
 from isel.urlnorm import canonicalize, lookup_urls, md5_number_lower
 
@@ -452,7 +457,11 @@ def build_until(golden_day: date, r: RankCfg) -> datetime:
 
 
 def measure_from(golden_day: date, cfg: Config) -> datetime:
-    """The end of G's guard window: the batch is complete and metricdb is open."""
+    """The end of G's guard window: Metric's deadline for G's batch.
+
+    Before it the job ranks G only once Metric has measured every golden tag
+    (`measured`), and waits instead of refusing; from it every check is final.
+    """
     return _day_at(golden_day, cfg.guard.month_window[1])
 
 
@@ -486,19 +495,27 @@ def pin_of(cfg: Config, golden_day: date) -> str | None:
     return mine[-1] if mine else None
 
 
-def observe(cfg: Config, golden_day: date, ports: Ports, *, metric: bool = True) -> Evidence:
-    """What the job sees for G; with `metric` False it reads no metricdb (before G)."""
+def observe(cfg: Config, golden_day: date, ports: Ports, *, metric: bool = True,
+            probe: bool = False) -> Evidence:
+    """What the job sees for G; with `metric` False it reads no metricdb (before G).
+
+    With `probe` it reads the batch only once every coverage table holds a row of G, so
+    the ticks that wait for Metric on G read a few coverage rows each.
+    """
     live, builds = ports.live_run(), tuple(ports.builds())
     pin, (text_run, text_complete) = pin_of(cfg, golden_day), pulled(cfg)
     if not metric:
         return Evidence(None, (), {}, live, builds, pin, text_run=text_run,
                         text_complete=text_complete)
-    batch = ports.metric.batch_before(_midnight(golden_day + timedelta(days=1)))
-    rows = tuple(ports.metric.batch_rows(batch.id)) if batch else ()
     last = _last_day(golden_day, cfg)
     coverage = {(tag, team): tuple(ports.metric.coverage_rows(
                     coverage_table(cfg.rank, tag, team), golden_day, last))
                 for tag in cfg.golden.tags for team in _team_names(cfg.rank)}
+    if probe and not all(coverage.values()):
+        return Evidence(None, (), coverage, live, builds, pin, text_run=text_run,
+                        text_complete=text_complete)
+    batch = ports.metric.batch_before(_midnight(golden_day + timedelta(days=1)))
+    rows = tuple(ports.metric.batch_rows(batch.id)) if batch else ()
     listed = frozenset(ports.listed(_lookup_spellings(rows))) if rows else frozenset()
     return Evidence(batch, rows, coverage, live, builds, pin, listed,
                     read_snapshot(cfg, golden_day), text_run, text_complete,
@@ -598,6 +615,7 @@ def pull_until(cfg: Config, now: datetime, golden_day: date) -> datetime:
 @dataclass(frozen=True)
 class Idle:
     why: str
+    warn: bool = False          # a scheduled tick sends `why` through `[notify]` once
 
 
 @dataclass(frozen=True)
@@ -807,6 +825,19 @@ def pinned(ev: Evidence) -> IndexBuild | None:
     return next((b for b in ev.builds if b.index == ev.pin), None)
 
 
+def measured(cfg: Config, golden_day: date, ev: Evidence) -> bool:
+    """Metric has measured every golden tag of G's batch, so G may be ranked now.
+
+    Metric commits a tag's `is_indexed` flags and its coverage rows in one transaction, so
+    a row in every coverage table of every golden tag means it measured the whole batch.
+    A batch of fewer tags (Dec 8 had head only) waits for `measure_from`.
+    """
+    return (ev.batch is not None and ev.batch.created_at >= _midnight(golden_day)
+            and batch_tags(cfg, ev) == list(cfg.golden.tags)
+            and all(len(ev.coverage[(tag, team)]) == 1
+                    for tag in cfg.golden.tags for team in _team_names(cfg.rank)))
+
+
 def missing_rows(cfg: Config, ev: Evidence) -> list[str]:
     """The coverage tables of the batch's tags that hold no row of G yet."""
     return [coverage_table(cfg.rank, tag, team) for tag in batch_tags(cfg, ev)
@@ -820,13 +851,18 @@ def plan(cfg: Config, now: datetime, record: RankRecord, ev: Evidence, *,
     A scheduled tick pulls crawlerdb text on G-1 before `rank.build_start` while
     `pull_due`, then builds between `rank.build_start` and `rank.build_latest` unless the
     newest build already holds the live list from that window. From G's
-    midnight it pins G's index and waits for `measure_from`. From there it refuses,
-    writes the shadow counts once, and waits until Metric has measured every row of
-    the batch. Once Metric has measured, the rows, the coverage rows, the live list and
-    any saved snapshot must agree before it builds, pins or writes. With the re-ranking
-    on, it ranks the batch before the shadow (`reranks`). A tick for a named
-    golden day skips the clock and the activation check, and builds if G has no index
-    of the live list.
+    midnight it pins G's index and waits until Metric has measured every golden tag
+    (`measured`) or `measure_from`, Metric's deadline, has come. Before the deadline a
+    scheduled tick refuses nothing: what Metric may still fix waits, and any other
+    reason waits and warns once, so a tick by hand can still build a missed index or
+    rank over a later activation. From the deadline the job refuses, writes the shadow
+    counts once, and waits until Metric has measured every row of the batch. Once
+    Metric has measured, the rows, the coverage rows, the live list and any saved
+    snapshot must agree before it builds, pins or writes. With the re-ranking on, it
+    ranks the batch before the shadow (`reranks`). A tick for a named golden day skips
+    the build clock and the activation check, builds if G has no index of the live
+    list, and refuses at once; before the deadline it too waits for Metric, so it
+    cannot refuse G before its batch exists.
     """
     idle = waiting(cfg, now, record, scheduled)
     if idle is not None:
@@ -852,13 +888,25 @@ def plan(cfg: Config, now: datetime, record: RankRecord, ev: Evidence, *,
     pin = pinned(ev)
     if ev.pin is not None and pin is None:
         return Idle(f"the pinned index {ev.pin} is missing")
-    if scheduled and now < measure_from(g, cfg):
-        if ev.pin is None and pin_candidate(ev, g, scheduled) is not None:
+    deadline = measure_from(g, cfg)
+    # Before Metric's deadline a scheduled tick waits for what Metric may still fix.
+    early = scheduled and now < deadline
+
+    def refuse(why: str) -> Refuse | Idle:
+        # Before the deadline a scheduled tick refuses nothing: a tick by hand may still
+        # build a missed index or rank over a later activation.
+        if early:
+            return Idle(f"{why}; refuses from {deadline.isoformat()}", warn=True)
+        return Refuse(why)
+
+    if now < deadline and not measured(cfg, g, ev):
+        if scheduled and ev.pin is None and pin_candidate(ev, g, scheduled) is not None:
             return Pin()
-        return Idle(f"measures from {measure_from(g, cfg).isoformat()}")
+        return Idle(f"waiting for Metric to measure every tag of G's batch; final from "
+                    f"{deadline.isoformat()}")
     reasons = refusals(cfg, g, ev, check_activation=scheduled)
     if reasons:
-        return Refuse("; ".join(reasons))
+        return refuse("; ".join(reasons))
     assert ev.live is not None, "refusals refuse without a live run"
     missing = missing_rows(cfg, ev)
     # Metric has measured: the rows must be what it counted, before any build or search.
@@ -866,34 +914,38 @@ def plan(cfg: Config, now: datetime, record: RankRecord, ev: Evidence, *,
         if ev.snapshot is not None:
             changes = snapshot_changes(ev.snapshot, snapshot_of(cfg, g, ev))
             if changes:
-                return Refuse("metricdb changed since the snapshot: " + "; ".join(changes))
+                return refuse("metricdb changed since the snapshot: " + "; ".join(changes))
         pending = unmeasured(cfg, ev)
         if pending:
             return Idle(f"waiting for Metric to measure {len(pending)} rows inserted after "
-                        f"its last measurement (first id {pending[0]})")
+                        f"its last measurement (first id {pending[0]})", warn=not early)
         reasons = count_mismatches(cfg, ev)
-        if reasons:
-            return Refuse("; ".join(reasons))
         wrong = indexed_mismatches(cfg, ev)
         if wrong:
-            return Refuse(f"{len(wrong)} rows' is_indexed disagree with the list of "
-                          f"{ev.live.label} (first id {wrong[0]}): Metric measured another "
-                          "list")
+            reasons.append(f"{len(wrong)} rows' is_indexed disagree with the list of "
+                           f"{ev.live.label} (first id {wrong[0]}): Metric measured another "
+                           "list")
+        if reasons and early:
+            return Idle("; ".join(reasons) + f"; waiting for Metric to measure again until "
+                        f"{deadline.isoformat()}")
+        if reasons:
+            return Refuse("; ".join(reasons))
     if pin is None:
         if pin_candidate(ev, g, scheduled) is not None:
             return Pin()
         if not scheduled:
             return Build()
-        return Refuse(f"no index of {ev.live.label} was built before {g}")
+        return refuse(f"no index of {ev.live.label} was built before {g}")
     if pin.prior_run != ev.live.label:
-        return Refuse(f"the live run is {ev.live.label}, but the pinned index {pin.index} "
+        return refuse(f"the live run is {ev.live.label}, but the pinned index {pin.index} "
                       f"holds the list of {pin.prior_run}")
     if reranks(cfg, ev, pin):
         return RankBatch()
     if record.shadow_at is None:
         return Shadow()
     if missing:
-        return Idle(f"waiting for Metric's coverage rows: {', '.join(missing)}")
+        return Idle(f"waiting for Metric's coverage rows: {', '.join(missing)}",
+                    warn=True)
     return MeasureWrite()
 
 
@@ -1230,8 +1282,9 @@ def _step(cfg: Config, now: datetime, record: RankRecord, ports: Ports, clock: C
     from isel.textindex import unpin
 
     g = record.golden_day
-    # metricdb is closed until G's guard window ends, and the batch is not complete.
-    ev = observe(cfg, g, ports, metric=not (scheduled and utc(now) < measure_from(g, cfg)))
+    # metricdb holds nothing of G before G; until G's deadline a tick probes the coverage.
+    ev = observe(cfg, g, ports, metric=not (scheduled and utc(now) < _midnight(g)),
+                 probe=utc(now) < measure_from(g, cfg))
     built = False
     while True:
         record = _seen(record, ev)
@@ -1336,6 +1389,10 @@ def tick(cfg: Config, ports: Ports, clock: Clock = utcnow,
                         decision = Idle(f"attempt {attempts} failed")
                         record = replace(record, attempts=attempts, reason=_reason(exc),
                                          status=Status.FAILED if failed else Status.PENDING)
+                if (scheduled and isinstance(decision, Idle) and decision.warn
+                        and record.reason != decision.why):
+                    record = replace(record, reason=decision.why)
+                    warn(cfg, "rank", g, decision.why)
                 _save(cfg, record)
                 if record.status in (Status.REFUSED, Status.FAILED):
                     alert(cfg, "rank", g, record.status, index=record.index)
@@ -1449,7 +1506,8 @@ class PgMetricDb:
         from isel.pg import open_metricdb
 
         if self._reader is None:
-            self._reader = open_metricdb(self._cfg)
+            # G's own checks wait for Metric (`measured`), not the golden-day window.
+            self._reader = open_metricdb(self._cfg, golden_days=False)
         return self._reader
 
     def close(self) -> None:
@@ -1476,11 +1534,11 @@ class PgMetricDb:
               rows: Sequence[CoverageWrite]) -> None:
         from psycopg import sql
 
-        from isel.pg import next_allowed_start, open_metricdb_writer
+        from isel.pg import metricdb_guard, next_allowed_start, open_metricdb_writer
 
         timeout_s = timeout_seconds(self._cfg.rank.session)
         now = utcnow()
-        start = next_allowed_start(now, timeout_s, self._cfg.guard)
+        start = next_allowed_start(now, timeout_s, metricdb_guard(self._cfg, golden_days=False))
         if start > now:
             log.info("metricdb window closed; writing at %s", start.isoformat())
             time.sleep((start - now).total_seconds())

@@ -10,6 +10,7 @@ from isel.pg import (
     ReadDeadline,
     ReadGuard,
     ReadOnlySession,
+    metricdb_guard,
     next_allowed_start,
     next_forbidden_window,
 )
@@ -31,6 +32,16 @@ def t(text: str) -> datetime:
 ])
 def test_next_allowed_start(base_cfg, start, duration_s, expected):
     assert next_allowed_start(t(start), duration_s, base_cfg.guard) == t(expected)
+
+
+@pytest.mark.parametrize("start, expected", [
+    ("2026-10-16 10:20", "2026-10-16 10:20"),    # a measurement day is open to the rank job
+    ("2026-10-16 10:58", "2026-10-16 11:10"),    # the hourly window still holds
+])
+def test_the_rank_jobs_metricdb_guard_keeps_only_the_hourly_window(base_cfg, start, expected):
+    guard = metricdb_guard(base_cfg, golden_days=False)
+    assert next_allowed_start(t(start), 60, guard) == t(expected)
+    assert metricdb_guard(base_cfg) == base_cfg.guard
 
 
 def test_next_allowed_start_needs_aware_time(base_cfg):
