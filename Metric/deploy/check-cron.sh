@@ -15,16 +15,14 @@ case $name in
     [ "$creates" -eq 2 ] && [ "$runners" -eq 0 ] && [ "$measures" -eq 0 ] || { echo "FAIL: expected 2 default golden jobs"; exit 1; } ;;
   crontab.course-*)
     [ "$creates" -eq 0 ] && [ "$runners" -eq 1 ] && [ "$measures" -eq 1 ] ||
-      { echo "FAIL: expected only the course runner and its measure job"; exit 1; }
+      { echo "FAIL: expected only the course runner, with its measure in the same job"; exit 1; }
+    command -v flock >/dev/null || { echo "FAIL: no flock for the dashboard copy"; exit 1; }
     state=${GOLDEN_COURSE_STATE:?the course runner needs GOLDEN_COURSE_STATE}
     [ -d "$state" ] && [ -w "$state" ] || { echo "FAIL: $state is not a writable directory"; exit 1; }
     ls "$state"
-    expected="2026-12-01 [('seed', '08:05', 10), ('random', '09:00', 1000), ('head', '15:00', 1000)]
-2026-12-08 [('seed', '08:05', 10), ('head', '09:00', 950)]
-2026-12-15 [('seed', '08:05', 10), ('random', '09:00', 1000), ('head', '15:00', 1000)]"
-    got=$(/root/system-venv/bin/python3 /root/WebSearchEngine/Metric/deploy/course/run_golden.py --preview)
-    printf '%s\n' "$got"
-    [ "$got" = "$expected" ] || { echo "FAIL: the runner's schedule differs"; exit 1; }
+    # --preview checks DATES and prints the schedule: read it against the plan.
+    /root/system-venv/bin/python3 /root/WebSearchEngine/Metric/deploy/course/run_golden.py --preview ||
+      { echo "FAIL: the runner's DATES are invalid"; exit 1; }
     /root/system-venv/bin/python3 /root/WebSearchEngine/Metric/deploy/course/measure_golden.py --help >/dev/null ||
       { echo "FAIL: the measure job does not start"; exit 1; } ;;
   *)

@@ -1,8 +1,10 @@
-"""Run the three December 2026 course batches using the installed Metric code.
+"""Run the course batches of DATES using the installed Metric code.
 
 Written by the course TA on Host1 (2026-11-23). Its state (`<date>.json`, `run.lock`)
 lives in GOLDEN_COURSE_STATE, a host directory, so it survives a container replacement.
-`--preview` prints the schedule and spends no search.
+The crontab calls it every 5 minutes of every day, so DATES alone says when a batch runs:
+a day not in DATES ends before any request. `--preview` checks DATES and prints it; it
+spends no search.
 """
 import argparse
 from datetime import date, datetime, time, timedelta
@@ -19,20 +21,69 @@ from zoneinfo import ZoneInfo
 TAIPEI = ZoneInfo('Asia/Taipei')
 STATE = Path(os.environ.get('GOLDEN_COURSE_STATE', Path(__file__).resolve().parent))
 APP = Path('/root/WebSearchEngine')
+# Taipei times. A batch's phases and its measurement must end on its Taipei day, before
+# 16:00 UTC: IndexSelection's golden day G is the UTC date, and its deadline is 16:00 UTC.
+# The golden days must also be IndexSelection's `guard.month_days` and
+# `schedule.swap_freeze_days`; `reserve_after` keys on the day of the month.
 DATES = {
     date(2026, 12, 1): [('seed', time(8, 5), 10), ('random', time(9), 1000), ('head', time(15), 1000)],
     date(2026, 12, 8): [('seed', time(8, 5), 10), ('head', time(9), 950)],
     date(2026, 12, 15): [('seed', time(8, 5), 10), ('random', time(9), 1000), ('head', time(15), 1000)],
+    date(2027, 1, 1): [('seed', time(8, 5), 10), ('random', time(9), 1000), ('head', time(15), 1000)],
+    date(2027, 1, 16): [('seed', time(8, 5), 10), ('random', time(9), 1000), ('head', time(15), 1000)],
 }
+PHASES = ('seed', 'random', 'head')
+FIRST_START, LAST_START = time(8), time(23)    # 00:00 to 15:00 UTC on G
+MAX_ATTEMPTS = 3
+
+
+def validate(dates):
+    """Raises ValueError unless every day starts with seed and runs its phases in order."""
+    for day, steps in dates.items():
+        names = [phase for phase, _, _ in steps]
+        starts = [start for _, start, _ in steps]
+        if not names or names[0] != 'seed' or len(set(names)) != len(names):
+            raise ValueError(f'{day}: phases must start with seed and appear once, got {names}')
+        if not set(names) <= set(PHASES):
+            raise ValueError(f'{day}: unknown phase in {names}')
+        if starts != sorted(set(starts)):
+            raise ValueError(f'{day}: phase times must increase')
+        if starts[0] < FIRST_START or starts[-1] > LAST_START:
+            raise ValueError(f'{day}: phases must start between {FIRST_START:%H:%M} and '
+                             f'{LAST_START:%H:%M} Taipei time')
+        if any(target <= 0 for _, _, target in steps):
+            raise ValueError(f'{day}: every phase needs a positive target')
+
+
+def ordered(keywords):
+    """The batch's keywords by frequency, ties by keyword.
+
+    Metric reads them without ORDER BY, and tagging a keyword moves its row, so equal
+    frequencies come back in another order. A rerun then samples another random set and
+    cuts another head set, and the phase never reaches its target.
+    """
+    return sorted(keywords, key=lambda k: (-k['frequency'], k['keyword']))
 
 
 def scheduled(now, state):
+    """The phase to run at `now` and its target, or None.
+
+    The caller holds `run.lock`, so a phase still `running` lost its process. Such a phase,
+    or a `failed` one, runs again until MAX_ATTEMPTS starts: random and head reuse the
+    results they already stored, so a rerun searches only what is missing. A seed runs
+    again only while it has created no batch, or the day would hold two.
+    """
     for phase, start, target in DATES.get(now.date(), ()):
-        if state.get(phase) == 'done':
+        status = state.get(phase)
+        if status == 'done':
             continue
-        if state.get(phase) is not None or now.time() < start:
+        if now.time() < start:
             return None
-        return phase, target
+        if status is None:
+            return phase, target
+        retry = (state.get(f'{phase}_attempts', 1) < MAX_ATTEMPTS
+                 and (phase != 'seed' or 'batch_id' not in state))
+        return (phase, target) if retry else None
     return None
 
 
@@ -120,7 +171,7 @@ def execute(phase, target, state, state_path, now):
         return {'batch_id': ids[0], 'keywords': len(keywords)}
 
     batch_id = state['batch_id']
-    keywords = reader._fetch_from_db(batch_id)
+    keywords = ordered(reader._fetch_from_db(batch_id))
     if len(keywords) < target:
         raise RuntimeError(f'Batch {batch_id} has only {len(keywords)} keywords')
     strategy_class = RandomQueryStrategy if phase == 'random' else HeadQueryStrategy
@@ -155,6 +206,11 @@ def main():
     parser.add_argument('--check-account', action='store_true')
     args = parser.parse_args()
     if args.preview:
+        try:
+            validate(DATES)
+        except ValueError as error:
+            print(f'Invalid DATES: {error}', file=sys.stderr)
+            sys.exit(1)
         for day, steps in DATES.items():
             print(day, [(phase, start.strftime('%H:%M'), count) for phase, start, count in steps])
         return
@@ -192,6 +248,7 @@ def main():
             return
         state[phase] = 'running'
         state[f'{phase}_started_at'] = now.isoformat()
+        state[f'{phase}_attempts'] = state.get(f'{phase}_attempts', 0) + 1
         save_state(path, state)
         try:
             result = execute(phase, allowed, state, path, now)
