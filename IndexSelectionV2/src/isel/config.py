@@ -323,6 +323,21 @@ class TextIndexCfg:
 
 
 @dataclass(frozen=True)
+class LtrAutoCfg:
+    """`isel ltr-train`: a bundle for the next G, from the batches the job ranked."""
+
+    enabled: bool                # the rank job trains before each G
+    train_start: str             # on G-1 from this time until rank.pull_start
+    max_batches: int             # the newest usable batches it trains on
+    folds: int                   # newest batches each tested once on the ones before
+    seeds: int                   # models per bundle, summed
+    trees: int
+    bootstrap: int               # keyword resamples of the gate's interval
+    max_loss: float              # rank rate the champion may beat it by: lower interval end
+    params: dict[str, int | float | str | bool]    # passed to lightgbm.train as-is
+
+
+@dataclass(frozen=True)
 class LtrCfg:
     """The learned re-ranking in `isel rank` (`isel.ltr`)."""
 
@@ -331,6 +346,7 @@ class LtrCfg:
     give_up_h: float
     max_drift: float
     num_threads: int
+    auto: LtrAutoCfg
 
 
 @dataclass(frozen=True)
@@ -383,7 +399,7 @@ QUERY_TYPES = ("combined_fields", "most_fields", "best_fields")
 PRIOR_SCORE_MODES = ("total", "multiply")
 # off: the loop idles; dry_run: it writes a run under work/delta only; publish: it swaps.
 DELTA_MODES = ("off", "dry_run", "publish")
-LTR_MODES = ("off", "shadow", "on")
+LTR_MODES = ("off", "on")
 LTR_BUNDLE_RE = re.compile(r"\d{8}-[0-9a-f]{12}")
 # OpenSearch index names are lowercase; the physical indices add "-<utc id>".
 INDEX_ALIAS_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
@@ -687,6 +703,18 @@ def _validate_ltr(cfg: Config, need: Any) -> None:
     need(r.give_up_h >= 0, "ltr.give_up_h must be >= 0")
     need(r.max_drift > 0, "ltr.max_drift must be > 0")
     need(r.num_threads > 0, "ltr.num_threads must be > 0")
+    a = r.auto
+    need(not a.enabled or r.mode == "on",
+         "ltr.auto.enabled needs ltr.mode on: only a re-ranking collects the rows")
+    need(hhmm_minutes(a.train_start) < hhmm_minutes(cfg.rank.pull_start),
+         "ltr.auto must train before G-1's rank.pull_start")
+    need(a.max_batches >= 2, "ltr.auto.max_batches must be >= 2: the gate tests on one of them")
+    need(min(a.folds, a.seeds, a.trees) >= 1, "ltr.auto.folds, seeds and trees must be >= 1")
+    need(a.bootstrap >= 100, "ltr.auto.bootstrap must be >= 100")
+    need(0 <= a.max_loss < 1, "ltr.auto.max_loss must be in [0, 1)")
+    need(a.params.get("objective") == "lambdarank", "ltr.auto.params.objective must be lambdarank")
+    need(not set(a.params) & {"num_threads", "seed", *LGBM_THREAD_ALIASES},
+         "ltr.auto.params must not set threads or the seed: ltr.num_threads and the seeds do")
 
 
 def _validate_full(cfg: Config, need: Any) -> None:
@@ -774,6 +802,12 @@ def _validate_rank(cfg: Config, need: Any) -> None:
     # The job ranks every batch day; a refresh cycle's golden day is one of them.
     need(set(cfg.schedule.swap_freeze_days) <= set(cfg.guard.month_days),
          "guard.month_days must hold every schedule.swap_freeze_days day")
+    # The job pulls and builds G's index of the live list from G-1's pull_start, so the
+    # cycle must have swapped by then; minutes from G's midnight.
+    swap_by = hhmm_minutes(cfg.schedule.swap_freeze_window[0]) - cfg.refresh.swap_margin_min
+    need(swap_by <= hhmm_minutes(r.pull_start) - 24 * 60,
+         "refresh.swap_margin_min must put swap_by at or before rank.pull_start on G-1, "
+         "or G's index holds a list that is not the one measured")
     need(r.poll_s > 0, "rank.poll_s must be > 0")
     need(r.prepull_after_h >= 0, "rank.prepull_after_h must be >= 0")
     need(r.max_attempts >= 1, "rank.max_attempts must be >= 1")

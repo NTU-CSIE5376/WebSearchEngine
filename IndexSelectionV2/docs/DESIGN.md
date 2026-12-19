@@ -54,9 +54,10 @@
 | Writing crawlerdb (the role can write) | Every session sets `default_transaction_read_only = on`. On top of that, `assert_read_only_sql` lexes each statement like PostgreSQL and allows one read statement only. `COPY` must be `COPY (SELECT ...) TO STDOUT`. Functions that change server state or run SQL text (`set_config`, `pg_terminate_backend`, advisory locks, `lo_*`, `query_to_xml`, ...) are refused. |
 | Long statements | `statement_timeout` defaults to 120 s and never exceeds `guard.timeout_cap_s`. A shard that hits a timeout is retried on the next run. |
 | Server temp files | No server-side sort or aggregate, `work_mem = 16MB`, no parallel workers. YugabyteDB's `crawler` role is no superuser and may not set `temp_file_limit`. |
-| Reading while the metric works | `ReadGuard` runs before every statement. A statement may not reach into the 1st and 16th 00:00–20:00 UTC or any hour's :58–:10, even at its full timeout. It pauses while more than `guard.max_io_waiters` other sessions wait on IO (median of 3 probes). A caller's deadline bounds both waits: the guard raises `ReadDeadline` rather than admit a statement that could end past it. |
+| Reading while the metric works | `ReadGuard` runs before every statement. A statement may not reach into the 1st and 16th 00:00–16:00 UTC or any hour's :58–:10, even at its full timeout. It pauses while more than `guard.max_io_waiters` other sessions wait on IO (median of 3 probes). A caller's deadline bounds both waits: the guard raises `ReadDeadline` rather than admit a statement that could end past it. |
 | Read load | `pull-full` reads one `yb_hash_code(url)` range per `COPY`, `full.hash_chunks` ranges per shard table (§4.1). All sessions share one budget of `full.max_mb_s` CSV bytes per second, to be set from a one-shard run on the cluster. |
 | Leaking credentials | DSNs come only from env variables or secret files (`pg.require_env`) and go straight to psycopg: no record, manifest or row holds one, and config holds only the variable names. An exception message is the one way a DSN could reach a file, so the rank job records only the exception class when its message `looks_like_credential`, and refresh records the class alone. Golden keywords and URLs are written as they are: "victoria secret" is data. |
+| The rank job on a golden day | Its metricdb reads and write keep only the hourly window (`metricdb_guard`): on G it waits for Metric by reading the coverage rows, and ranks the batch once every golden tag is measured. |
 
 **Full export.** `pull-full` opens `full.connections` sessions. Each takes whole shards
 from a shared queue and writes `full/export/shard=NNN/part-<lo>-<hi>.parquet`. Output is
@@ -299,8 +300,8 @@ table yet. `publish` refuses a database that is not at the newest revision.
 
 **Swap (transaction 2).** Within `lock_timeout` 5 s, `swap` renames current to prev and
 the new table to current, constraints included. A reader waits milliseconds and never
-sees half a list. Swaps are refused on the 1st and 16th, 11:30–20:00 UTC, because the
-metric builds the random set at 12:00 and the head set at 18:00.
+sees half a list. Swaps are refused on the 1st and 16th, 00:00–16:00 UTC, because
+Metric's course runner reads the list from its first phase (00:05) to its measurement.
 
 **Rollback.** `rollback` exchanges current and prev.
 
@@ -412,16 +413,15 @@ $D --profile recrawl stop recrawl-plan # stops sending new jobs at once
 `$D --profile refresh up -d refresh` starts a loop that makes a new list live before
 every golden day G (a `schedule.swap_freeze_days` day). Run `check-config` on the image
 first. The service needs the TA's standing approval: it reads crawlerdb (`pull-full`)
-and metricdb (`pull-golden`) once per golden day: every two weeks, weekly in December
-2026.
+and metricdb (`pull-golden`) once per golden day.
 
 Each G owns one cycle (`isel/schedule.py`, `[refresh]` in the config):
 
 | Time (UTC) | What happens |
 |---|---|
 | `start_at` = G−2, 02:15 | clear the old export; pull golden and dims; export crawlerdb |
-| until `swap_by` = G 11:00 | derive the sample and positives, train, score, select; publish; swap |
-| after the swap | verify; `recrawl-sync`, which starts only with 2 h left before the 11:30 freeze or after the freeze ends; delete every selection run but live and prev |
+| until `swap_by` = G−1 15:00 | derive the sample and positives, train, score, select; publish; swap |
+| after the swap | verify; `recrawl-sync`, which starts only with 2 h left before the 00:00 freeze or after the freeze ends; delete every selection run but live and prev |
 | `ends_at` = the next G−2, 02:15 | the next cycle starts |
 
 The steps after the swap run even after `swap_by`. The live run belongs to the cycle
@@ -456,19 +456,22 @@ when its `model_runs.cutoff_datetime` is at or after `start_at`.
   and prev.
 - **The text index** is built by the `rank` service on G-1, which then writes G's rank
   rate (`docs/TEXT_INDEX.md`, "The rank job"). Refresh does not build it.
-- **December 2026** has batches and new lists on Dec 1, 8 and 15:
-  `config/december-2026.toml` goes after the other configs, through
-  `deploy/compose.december-2026.yaml`. Its cycles start at G-2 02:15 and must swap by
-  G-1 15:00 (`refresh.swap_margin_min` 540), when the rank job starts on G's list; a
-  cycle that misses it ends `skipped_late` and G keeps the previous list. Recreate
-  `refresh` with it while no cycle sits between its `start_at` and `clear_by`: after
-  the Dec 1 cycle and before Dec 6 02:15 UTC. A start up to Dec 6 14:15 still makes the
-  Dec 8 list; a later one leaves Dec 8 on the Dec 1 list, and Dec 15 gets its list from
-  a start before Dec 13 14:15:
-  `docker compose --env-file ~/isel/compose.env -f deploy/compose.compute.yaml -f
-  deploy/compose.december-2026.yaml --profile refresh up -d refresh`. Without it the
-  cycle makes a Dec 16 list, which may swap on Dec 15 after Metric measured, and the
-  rank job refuses Dec 15. The `rank` service takes it from its first start.
+- **The swap deadline.** `swap_by` is G−1 15:00 (`refresh.swap_margin_min` 540), when
+  the rank job starts on G's list: it pulls that list's text and builds its index on
+  G−1, so a later swap would leave G with no index of the measured list. A cycle that
+  misses it ends `skipped_late` and G keeps the previous list. The config check refuses
+  a `swap_margin_min` or `swap_freeze_window` that puts `swap_by` after
+  `rank.pull_start`.
+- **Changing the golden days.** Metric's course runner (`Metric/deploy/course/
+  run_golden.py`, `DATES`) decides the days and times. Here the days are
+  `guard.month_days` and `schedule.swap_freeze_days`; a test in `tests/
+  test_course_schedule.py` checks that the two agree. Times need no change as long as
+  `run_golden.py --preview` accepts them (Taipei 08:00–23:00, G 00:00–15:00 UTC): the
+  rank job waits for Metric's rows, and the freeze and the rank deadline end at
+  16:00 UTC. A schedule that measures later, such as the default crontab's head set at
+  18:00, needs `guard.month_window` and `schedule.swap_freeze_window` to end after it.
+  Build the image and recreate `refresh`, `delta` and `rank` before the new G−2 02:15,
+  and not while a cycle sits between its `start_at` and `clear_by`.
 - **Free disk.** The export stops before a file when `work_dir` has less than
   `full.min_free_gb` (150 GB) free. Its clear frees the old export first, so the disk
   needs about 150 GB plus the growth of the new export, and the score's DuckDB spill
@@ -519,6 +522,10 @@ A message names the service, the golden day, the state and, for refresh, the ste
 exception class. It never holds an exception's text, which can hold a DSN: read that in the
 service's log. A webhook that fails is logged (`alert not sent`) and changes nothing else.
 It is not sent again.
+
+Rank also says that G `still waits`, once for each reason, with the job's own reason
+text: before G's deadline (`measure_from`) for a reason that would refuse G, which a
+tick by hand may still fix, and from it while Metric has not measured all of G.
 
 Delta is the second alarm for a list that did not go live. It runs in its own container,
 and at `delta.scan_start` on G-1 it refuses a live list from another cycle. That includes a
@@ -645,7 +652,7 @@ from `delta.scan_start`, as `delta.mode` says:
 | `delta.mode` | What the loop does on G-1 |
 |---|---|
 | `off` (base config) | nothing |
-| `dry_run` (December overlay) | scans, scores and writes the derived run under the scan; no database |
+| `dry_run` | scans, scores and writes the derived run under the scan; no database |
 | `publish` | also loads, swaps and syncs the recrawl, before `delta.publish_by` |
 
 Its record of G is `work/delta_state/<G>.json` (outside `work/delta`, which a refresh

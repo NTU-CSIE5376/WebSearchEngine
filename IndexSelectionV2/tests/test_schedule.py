@@ -13,13 +13,13 @@ def _at(y, m, d, hh=0, mm=0):
 
 
 @pytest.mark.parametrize("now, allowed", [
-    (_at(2026, 10, 16, 11, 29), True),
-    (_at(2026, 10, 16, 11, 30), False),    # random set at 12:00
-    (_at(2026, 10, 16, 19, 59), False),    # head set at 18:00
-    (_at(2026, 10, 16, 20, 0), True),
+    (_at(2026, 10, 15, 23, 59), True),
+    (_at(2026, 10, 16, 0, 0), False),      # seed at 00:05
+    (_at(2026, 10, 16, 15, 59), False),    # the runner's Taipei day ends at 16:00
+    (_at(2026, 10, 16, 16, 0), True),
     (_at(2026, 10, 15, 15, 0), True),
-    # 2026-10-17 01:00 in Taipei is 10-16 17:00 UTC: inside the freeze.
-    (datetime(2026, 10, 17, 1, 0, tzinfo=timezone(timedelta(hours=8))), False),
+    # 2026-10-16 23:00 in Taipei is 10-16 15:00 UTC: inside the freeze.
+    (datetime(2026, 10, 16, 23, 0, tzinfo=timezone(timedelta(hours=8))), False),
 ])
 def test_swaps_wait_while_the_metric_reads_the_list(base_cfg, now, allowed):
     assert swap_allowed(now, base_cfg.schedule) is allowed
@@ -68,14 +68,14 @@ def test_the_shortest_gap_needs_a_golden_day():
 def test_the_window_of_a_golden_day(base_cfg):
     assert window(date(2026, 12, 1), base_cfg) == Window(
         date(2026, 12, 1), start_at=_at(2026, 11, 29, 2, 15),
-        clear_by=_at(2026, 11, 29, 14, 15), swap_by=_at(2026, 12, 1, 11, 0),
-        freeze_start=_at(2026, 12, 1, 11, 30), freeze_end=_at(2026, 12, 1, 20, 0),
+        clear_by=_at(2026, 11, 29, 14, 15), swap_by=_at(2026, 11, 30, 15, 0),
+        freeze_start=_at(2026, 12, 1), freeze_end=_at(2026, 12, 1, 16, 0),
         ends_at=_at(2026, 12, 14, 2, 15))
 
 
 def test_the_window_of_a_16th(base_cfg):
     w = window(date(2026, 12, 16), base_cfg)
-    assert (w.start_at, w.swap_by) == (_at(2026, 12, 14, 2, 15), _at(2026, 12, 16, 11, 0))
+    assert (w.start_at, w.swap_by) == (_at(2026, 12, 14, 2, 15), _at(2026, 12, 15, 15, 0))
 
 
 def test_a_cycle_spans_the_new_year(base_cfg):
@@ -125,27 +125,14 @@ def test_cycles_tile_time_without_gaps_or_overlaps(base_cfg):
         now += timedelta(hours=7)
 
 
-def test_the_december_overlay_cycles_on_every_batch_day():
-    from conftest import BASE
-
-    from isel.config import load_config
+@pytest.mark.parametrize("golden_day", [date(2027, 1, 1), date(2027, 1, 16), date(2027, 2, 1)])
+def test_the_swap_comes_before_the_rank_jobs_pull_on_every_golden_day(base_cfg, golden_day):
     from isel.rankjob import work_from
 
-    cfg = load_config([BASE, BASE.parent / "december-2026.toml"])
-    dec1, dec8, dec15 = (window(date(2026, 12, d), cfg) for d in (1, 8, 15))
-    # Dec 1 keeps the start the deployed base config gave it, so its done outcome holds.
-    assert (dec1.start_at, dec1.clear_by, dec1.ends_at) == (
-        _at(2026, 11, 29, 2, 15), _at(2026, 11, 29, 14, 15), dec8.start_at)
-    assert (dec8.start_at, dec8.clear_by, dec8.swap_by, dec8.ends_at) == (
-        _at(2026, 12, 6, 2, 15), _at(2026, 12, 6, 14, 15), _at(2026, 12, 7, 15),
-        dec15.start_at)
-    assert (dec15.start_at, dec15.swap_by, dec15.ends_at) == (
-        _at(2026, 12, 13, 2, 15), _at(2026, 12, 14, 15), _at(2026, 12, 30, 2, 15))
-    for w in (dec1, dec8, dec15):
-        # The rank job pulls and builds G's list from G-1 15:00: the swap comes first.
-        assert w.swap_by == work_from(w.golden_day, cfg.rank)
-        assert (w.freeze_start, w.freeze_end) == (
-            _at(2026, 12, w.golden_day.day), _at(2026, 12, w.golden_day.day, 16))
-    # Dec 8's head set is read under the Dec 8 list, swapped before the freeze.
-    assert cycle_at(_at(2026, 12, 8, 1), cfg).golden_day == date(2026, 12, 8)
-    assert not swap_allowed(_at(2026, 12, 8, 1), cfg.schedule)
+    w = window(golden_day, base_cfg)
+    # The rank job pulls and builds G's list from G-1 15:00: the swap comes first.
+    assert w.swap_by == work_from(golden_day, base_cfg.rank)
+    day = _at(golden_day.year, golden_day.month, golden_day.day)
+    # The course runner reads the list from its seed at 00:05 to its measurement.
+    assert (w.freeze_start, w.freeze_end) == (day, day + timedelta(hours=16))
+    assert cycle_at(day + timedelta(hours=1), base_cfg).golden_day == golden_day

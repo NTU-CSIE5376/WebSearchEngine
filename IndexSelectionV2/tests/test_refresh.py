@@ -186,11 +186,11 @@ VERIFIED = Outcome(G, verify=VerifyRecord("r1", 9, {"head": 0.5}))
 
 
 @pytest.mark.parametrize("now, decision", [
-    # The budget is 2 h, so a sync may still start at 09:30 before the 11:30 freeze.
-    (_at(12, 1, 9, 30), "run_until_freeze"),
-    (_at(12, 1, 9, 31), "idle"),
+    # The budget is 2 h, so a sync may still start at 22:00 before the 00:00 freeze.
+    (_at(11, 30, 22), "run_until_freeze"),
+    (_at(11, 30, 22, 1), "idle"),
     (_at(12, 1, 15), "idle"),
-    (_at(12, 1, 20), "run_until_end"),
+    (_at(12, 1, 16), "run_until_end"),
     (_at(11, 29, 4), "run_until_freeze"),
 ])
 def test_plan_starts_a_sync_only_with_its_budget_outside_the_freeze(cfg, w, now, decision):
@@ -653,7 +653,7 @@ def test_status_changes_nothing(cfg, db):
     before = tree()
     report = status(cfg, lambda: _at(11, 30, 3))
     assert tree() == before
-    assert report["next"] == {"run": "publish", "deadline": _at(12, 1, 11).isoformat()}
+    assert report["next"] == {"run": "publish", "deadline": _at(11, 30, 15).isoformat()}
     assert report["work_lock"] == "free"
     assert [s["done"] for s in report["steps"]] == [True] * 9 + [False] * 5
 
@@ -734,7 +734,7 @@ def test_every_command_decides_whether_it_needs_the_work_lock():
     assert {name for name, c in COMMANDS.items() if not c.work} == {
         "check-config", "notify-test", "report", "verify-live", "recrawl-plan", "recrawl-archive",
         "text-index-build", "text-index-crawlerdb-text", "text-index-eval",
-        "validate-manifest", "refresh", "rank", "delta"}
+        "validate-manifest", "refresh", "rank", "delta", "ltr-train", "ltr-backfill"}
 
 
 def test_refresh_needs_exactly_one_mode(cli_config, capsys):

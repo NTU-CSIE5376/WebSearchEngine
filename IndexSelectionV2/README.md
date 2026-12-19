@@ -56,9 +56,9 @@ container run, except the two opt-in recrawl services below.
 
 - It never writes crawlerdb, metricdb or the v1 selectdb (`:5444`). Every session to
   crawlerdb and metricdb is read-only on the server and behind a client-side SQL gate.
-- It never reads crawlerdb during the measurement days (1st and 16th, 00:00–20:00 UTC)
+- It never reads crawlerdb during the measurement days (1st and 16th, 00:00–16:00 UTC)
   or in each hour's :58–:10 window, when the metric scans the crawl tables.
-- It never swaps the list on the 1st and 16th between 11:30 and 20:00 UTC, so the head
+- It never swaps the list on the 1st and 16th between 00:00 and 16:00 UTC, so the head
   and random sets of one batch see the same list.
 - The `refresh` service never publishes a manifest that fails its checksums or row
   count, and never rebuilds the text index.

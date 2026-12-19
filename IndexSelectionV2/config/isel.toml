@@ -9,7 +9,8 @@ app_name = "isel"                        # application_name prefix on every DB s
 [guard]                                  # checked before every crawlerdb and metricdb statement (UTC)
 month_days = [1, 16]                     # golden creation and measurement days; the
                                          # rank job ranks each one's batch
-month_window = ["00:00", "20:00"]
+month_window = ["00:00", "16:00"]        # Metric's course runner works on G's Taipei day,
+                                         # which ends at 16:00 UTC; the rank job's deadline
 hourly_window = [58, 10]                 # minutes; wraps past the hour. The metric hourly scan
                                          # ran :00-:07 (2026-10-11); statements end before :58
 max_io_waiters = 15                      # active backends waiting on IO; hourly scan hits 25-37
@@ -244,9 +245,9 @@ max_db_bytes = 200000000000              # refuse a load that would grow selectd
 est_bytes_per_row = 230                  # heap + primary key per selected URL
 verify_chunk = 10000                     # URLs per lookup, as in the official metric
 
-[schedule]                               # the metric reads the list right after creating a batch
+[schedule]                               # the metric reads the list from G's first phase
 swap_freeze_days = [1, 16]
-swap_freeze_window = ["11:30", "20:00"]  # random set at 12:00, head set at 18:00 UTC
+swap_freeze_window = ["00:00", "16:00"]  # seed 00:05, random 01:00, head 07:00 UTC in Dec
 
 [refresh]                                # `isel refresh --loop`: a new list for each golden day G
                                          # (a schedule.swap_freeze_days day); docs/DESIGN.md §11
@@ -257,8 +258,9 @@ start_grace_min = 720                    # a cycle clears the previous export on
                                          # start or restart keeps it and skips the cycle.
                                          # 720 leaves 33 h 45 min, ~27 h of read windows,
                                          # before the guard closes crawlerdb on G
-swap_margin_min = 30                     # swap_by = freeze start - this = G 11:00; above the
-                                         # swap retries (selectdb: 5 x 30 s)
+swap_margin_min = 540                    # swap_by = freeze start - this = G-1 15:00, when
+                                         # the rank job starts on G's list; above the swap
+                                         # retries (selectdb: 5 x 30 s)
 sync_budget_min = 120                    # recrawl-sync starts only this long before the
                                          # freeze; otherwise after the freeze ends
 max_attempts = 3                         # failures of one step before the cycle is `failed`
@@ -441,10 +443,15 @@ prepull_after_h = 6.0                    # the live run must be active this long
                                          # the recrawl has given text to part of the list
 build_start = "17:30"                    # G-1: the index of the live list is built from
 build_latest = "23:00"                   # here. G pins a build that started before G, and
-                                         # ranks from G's guard window end: a 64M build
-                                         # (~4.3 h) failed or of a list swapped after 17:30
-                                         # can start again until 23:00 and end by ~03:20
-poll_s = 600.0                           # seconds between ticks
+                                         # ranks once Metric has measured (07:30 in Dec):
+                                         # a 64M build (~4.3 h) failed or of a list swapped
+                                         # after 17:30 can start again until 23:00 and end
+                                         # by ~03:20
+poll_s = 300.0                           # seconds between ticks; on G a waiting tick reads
+                                         # only the coverage rows, so G is ranked within
+                                         # this long of Metric's measurement. Failed ticks
+                                         # are this far apart too: max_attempts of them
+                                         # span at least 10 min of an outage
 max_attempts = 3                         # failed ticks of one G before its record is `failed`
 writer_dsn_env = "ISEL_METRICDB_RANK_DSN"   # metricdb role isel_rank: UPDATE on
                                          # metric_url.is_ranked and the coverage ranked_*
@@ -460,10 +467,11 @@ idle_in_transaction_session_timeout = "60s"
 
 [ltr]                                    # `isel rank`: a learned re-ranking of the text
                                          # index's best hits; docs/TEXT_INDEX.md
-mode = "off"                             # off | shadow | on: "on" writes G's rank rate from
-                                         # the first bundle that works and records the
-                                         # text_index ranking beside it, "shadow" the reverse.
-                                         # A G whose top k is saved keeps it whatever this says
+mode = "off"                             # off | on: "on" writes G's rank rate from the
+                                         # first bundle that works and records the
+                                         # text_index ranking beside it; Host2 turns it on
+                                         # in text_index/host2.toml. A G whose top k is
+                                         # saved keeps it whatever this says
 bundles = []                             # model directories under work/ltr, best first; if all
                                          # of them fail, the whole batch keeps the text_index
                                          # ranking. A name pins its files by hash
@@ -474,3 +482,34 @@ max_drift = 0.75                         # training sd that a feature's batch me
                                          # Dec 8; an input read as zeros moved one by 0.99
                                          # or more
 num_threads = 4                          # of a prediction; the rank service has 4 CPUs
+
+[ltr.auto]                               # `isel ltr-train`: before each G, a bundle trained
+                                         # on the candidates the job saved when it ranked
+                                         # the earlier batches; docs/TEXT_INDEX.md
+enabled = false                          # needs mode on, which saves them
+train_start = "03:00"                    # on G-1: the refresh cycle of G pulled the last
+                                         # batch's golden rows on G-2, before G-1's pull
+max_batches = 8                          # the newest usable ones: ~4 months at two a month
+folds = 2                                # newest batches, each tested on the ones before
+seeds = 6
+trees = 500
+bootstrap = 10000                        # keyword resamples of the gate's 95 % interval
+max_loss = 0.005                         # rank rate the champion may beat the model by on
+                                         # the newest batch, at the 95 % interval's lower
+                                         # end. At a half width of 0.29 points (950
+                                         # keywords) a model as good passes 9 times in 10,
+                                         # one 0.5 points worse 1 in 40
+
+[ltr.auto.params]                        # the Dec 15 bundles' (F) settings; lightgbm.train
+objective = "lambdarank"
+learning_rate = 0.05
+num_leaves = 31
+min_data_in_leaf = 100
+feature_fraction = 0.6
+bagging_fraction = 0.8
+bagging_freq = 1
+lambda_l2 = 5.0
+lambdarank_truncation_level = 100
+deterministic = true
+force_row_wise = true
+verbose = -1

@@ -92,12 +92,31 @@ def test_base_config_loads(base_cfg):
     ("[rank]\nteams = { a = [0, 256] }\n", "shard ranges"),
     ("[rank.session]\nstatement_timeout = '1000s'\n", "rank.session.statement_timeout"),
     ("[ltr]\nmode = 'live'\n", r"ltr\.mode must be one of"),
+    ("[ltr]\nmode = 'shadow'\nbundles = ['20261213-0123456789ab']\n", r"ltr\.mode must be one of"),
     ("[ltr]\nmode = 'on'\n", r"ltr\.bundles must not be empty unless"),
     ("[ltr]\nbundles = ['../models/x']\n", r"ltr\.bundles must be distinct names"),
     ("[ltr]\nbundles = ['20261213-0123456789ab', '20261213-0123456789ab']\n", "distinct names"),
     ("[ltr]\ngive_up_h = -1.0\n", r"ltr\.give_up_h must be >= 0"),
     ("[ltr]\nmax_drift = 0.0\n", r"ltr\.max_drift must be > 0"),
     ("[ltr]\nnum_threads = 0\n", r"ltr\.num_threads must be > 0"),
+    # Only a re-ranking collects the rows the training learns from.
+    ("[ltr.auto]\nenabled = true\n", r"ltr\.auto\.enabled needs ltr\.mode on"),
+    # Settings the code fixes: G-1, hist features, at least two batches.
+    ("[ltr.auto]\nfeatures = 'hist'\n", "unknown keys"),
+    ("[ltr.auto]\ntrain_days_before = 1\n", "unknown keys"),
+    ("[ltr.auto]\nmin_batches = 2\n", "unknown keys"),
+    ("[ltr.auto]\nmin_gain_over_bundle = 0.0\n", "unknown keys"),
+    # G-1 at 15:00 is rank.pull_start: the training must be over by then.
+    ("[ltr.auto]\ntrain_start = '15:00'\n", "must train before G-1's rank.pull_start"),
+    ("[ltr.auto]\ntrain_start = '3am'\n", "HH:MM"),
+    ("[ltr.auto]\nmax_batches = 1\n", "max_batches must be >= 2"),
+    ("[ltr.auto]\nseeds = 0\n", "folds, seeds and trees must be >= 1"),
+    ("[ltr.auto]\nbootstrap = 10\n", "bootstrap must be >= 100"),
+    ("[ltr.auto]\nmax_loss = 1.0\n", r"max_loss must be in \[0, 1\)"),
+    ("[ltr.auto]\nmax_loss = -0.01\n", r"max_loss must be in \[0, 1\)"),
+    ("[ltr.auto.params]\nobjective = 'regression'\n", "objective must be lambdarank"),
+    ("[ltr.auto.params]\nnthread = 2\n", "must not set threads or the seed"),
+    ("[ltr.auto.params]\nseed = 2\n", "must not set threads or the seed"),
     ("[delta]\nday_offset = 0\n", r"delta\.day_offset must be >= 1"),
     ("[delta]\nscan_start = '14:30'\n", "scan_start must come before"),
     # The rank job pulls the live list's crawlerdb text from 15:00 on G-1.
@@ -116,6 +135,10 @@ def test_base_config_loads(base_cfg):
     # 2 minutes is shorter than 5 swap retries x 30 s.
     ("[refresh]\nswap_margin_min = 2\n", "swap_margin_min must exceed"),
     ("[refresh]\nswap_margin_min = 3500\n", "no time between the cycle start and swap_by"),
+    # The old G 11:00 swap_by: after the rank job pulled and built G's index on G-1.
+    ("[refresh]\nswap_margin_min = 30\n", "swap_by at or before rank.pull_start"),
+    ("[schedule]\nswap_freeze_window = ['11:30', '16:00']\n",
+     "swap_by at or before rank.pull_start"),
     ("[refresh]\nstart_grace_min = 0\n", "start_grace_min must be > 0"),
     ("[refresh]\nsync_budget_min = 0\n", "sync_budget_min must be 1 to 1439"),
     ("[refresh]\nsync_budget_min = 1440\n", "sync_budget_min must be 1 to 1439"),
@@ -185,3 +208,11 @@ def test_config_needs_the_lightgbm_thread_count(tmp_path):
     path.write_text(text)
     with pytest.raises(ConfigError, match="num_threads must be an integer > 0"):
         load_config([path])
+
+
+def test_host2_overlay_turns_the_learned_re_ranking_on(base_cfg):
+    host2 = [BASE, ROOT / "config/container.toml", ROOT / "config/text_index/host2.toml"]
+    cfg = load_config(host2)
+    assert (cfg.ltr.mode, cfg.ltr.auto.enabled) == ("on", True)
+    assert cfg.ltr.bundles == ["20261211-dd7b1395031e", "20261211-dbda12df8eeb"]
+    assert (base_cfg.ltr.mode, base_cfg.ltr.auto.enabled) == ("off", False)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 from datetime import UTC, datetime
 from math import log, log1p
 
@@ -26,6 +27,7 @@ RECIPE = Recipe(
     neighbours=50, min_similarity=0.1, script_pseudo=50.0)
 BIG = str(2**64 - 5)                 # a doc id that a float would round to 2^64
 INDEX = "isel-text-1"
+CREATED = datetime(2026, 12, 15, 0, 5, tzinfo=UTC)     # the batch; the export is older
 
 
 def _cand(id="1", url="https://www.a.com/x", title="", lang="en", prior=0.0,
@@ -122,6 +124,16 @@ def test_history_counts_hosts_paths_and_scripts_up_to_its_batch():
     assert weather["h_knn"] > weather["h_knn_hp"] > 0 == gis["h_knn"]
 
 
+def test_history_before_a_batch_holds_only_the_batches_created_before_it():
+    golden = _golden(PAST).set_column(1, "batch_created_at", pa.array(
+        [datetime(2026, 11, b - 19, tzinfo=UTC) for b, *_ in PAST], pa.timestamp("us", tz="UTC")))
+    rows, last = ltr.history_before(golden, datetime(2026, 11, 2, 0, 0, 1, tzinfo=UTC))
+    assert last == 21 and set(rows["query_id"].to_pylist()) == {1, 2, 3}
+    rows, last = ltr.history_before(golden, datetime(2026, 11, 2, tzinfo=UTC))
+    assert last == 20 and set(rows["query_id"].to_pylist()) == {1}
+    assert ltr.history_before(golden, datetime(2026, 11, 1, tzinfo=UTC))[1] == 0
+
+
 def test_equally_similar_past_keywords_vote_in_their_order():
     # Two past keywords tie, and one vote is left: the first one gets it on every machine.
     rows = [(20, n, "same words", 1, f"https://h{n}.com/") for n in range(40)]
@@ -213,6 +225,11 @@ def world(tmp_path, stub):
     return cfg, OpenSearch(stub.url, 5.0, 0, 0.0)
 
 
+def _rerank(cfg, client, name, keywords, created=CREATED):
+    return ltr.rerank(cfg, name, ltr.collect(cfg, client, RECIPE, INDEX, keywords, created,
+                                             wait_for_links=True))
+
+
 def test_candidates_are_the_union_of_the_pools_with_every_field_score(world, stub):
     cfg, client = world
     tokens, cands = ltr.candidates(client, cfg.text_index, RECIPE, INDEX, "alpha")
@@ -237,7 +254,7 @@ def test_the_pools_follow_the_recipe_and_not_the_formulas_config(world):
 def test_rerank_orders_by_the_model_and_caps_each_host(world, tmp_path):
     cfg, client = world
     name = _save(tmp_path / "ltr")
-    tops, facts = ltr.rerank(cfg, client, name, INDEX, ["alpha", "nothing"])
+    tops, facts = _rerank(cfg, client, name, ["nothing", "alpha"])
     # Body scores 9, 7, 5, 2: the cap of two drops a.com's third page. www.a.com is a.com.
     assert tops == {"alpha": [BIG, "8", "9"], "nothing": []}
     assert facts["candidates"] == 4 and facts["export"] == "2026-12-13T02:20:00+00:00"
@@ -248,47 +265,108 @@ def test_equal_scores_are_ordered_by_doc_id(world, stub, tmp_path):
     cfg, client = world
     stub.field_scores = {("body", "alpha"): dict.fromkeys(PAGES, 5.0)}
     name = _save(tmp_path / "ltr", recipe=dataclasses.replace(RECIPE, host_cap=9))
-    tops, _ = ltr.rerank(cfg, client, name, INDEX, ["alpha"])
+    tops, _ = _rerank(cfg, client, name, ["alpha"])
     assert tops["alpha"] == ["7", "8", "9", BIG]
 
 
-def test_a_bundle_without_link_features_needs_no_export(world, tmp_path):
+@pytest.mark.parametrize("export", ["missing", "after the batch"])
+def test_a_bundle_without_link_features_needs_no_export(world, tmp_path, export):
     cfg, client = world
-    (tmp_path / "full" / "export" / "_meta.json").unlink()
-    with pytest.raises(LtrError, match="no finished export"):
-        ltr.rerank(cfg, client, _save(tmp_path / "ltr"), INDEX, ["alpha"])
+    if export == "missing":
+        (tmp_path / "full" / "export" / "_meta.json").unlink()
+    # An export that started after the batch may know pages its answers led to.
+    created = datetime(2026, 12, 13, 2, 20, tzinfo=UTC) if export != "missing" else CREATED
+    rows = ltr.collect(cfg, client, RECIPE, INDEX, ["alpha"], created, wait_for_links=True)
+    assert rows.links is None and len(rows.cands["alpha"]) == 4
+    why = "no finished export" if export == "missing" else "after the batch was created"
+    with pytest.raises(LtrError, match=f"have no inlinks: .*{why}"):
+        ltr.rerank(cfg, _save(tmp_path / "ltr"), rows)
     features = (*ltr.TEXT_FEATURES, *ltr.HISTORY_FEATURES)
-    tops, facts = ltr.rerank(cfg, client, _save(tmp_path / "ltr", features), INDEX, ["alpha"])
+    tops, facts = ltr.rerank(cfg, _save(tmp_path / "ltr", features), rows)
     assert tops["alpha"] == [BIG, "8", "9"] and "export" not in facts
+
+
+def test_a_refresh_step_holds_the_inlinks_back_only_while_the_job_waits(world):
+    cfg, client = world
+    with work_lock(cfg, exclusive=True):
+        with pytest.raises(LockBusy):
+            ltr.collect(cfg, client, RECIPE, INDEX, ["alpha"], CREATED, wait_for_links=True)
+        rows = ltr.collect(cfg, client, RECIPE, INDEX, ["alpha"], CREATED,
+                           wait_for_links=False)
+    assert rows.links is None and len(rows.cands["alpha"]) == 4
+    assert rows.meta["links_missing"] == "a refresh step held the work lock"
+
+
+def test_an_export_that_cannot_be_read_leaves_only_the_inlinks_out(world, tmp_path):
+    cfg, client = world
+    for part in (tmp_path / "full" / "export").glob("shard=*/part-*.parquet"):
+        part.write_bytes(b"not parquet")
+    rows = ltr.collect(cfg, client, RECIPE, INDEX, ["alpha"], CREATED, wait_for_links=True)
+    assert rows.links is None and len(rows.cands["alpha"]) == 4
+    assert rows.meta["links_missing"].startswith("the export cannot be read (")
+    features = (*ltr.TEXT_FEATURES, *ltr.HISTORY_FEATURES)
+    assert ltr.rerank(cfg, _save(tmp_path / "ltr", features), rows)[0]["alpha"] == [BIG, "8", "9"]
+
+
+def test_saved_rows_rank_as_the_collected_ones(world, tmp_path):
+    cfg, client = world
+    rows = ltr.collect(cfg, client, RECIPE, INDEX, ["nothing", "alpha"], CREATED,
+                       wait_for_links=True)
+    rows = dataclasses.replace(rows, meta={**rows.meta, "batch_id": 25})
+    ltr.save_rows(tmp_path / "rows.parquet", rows)
+    back = ltr.read_rows(tmp_path / "rows.parquet")
+    # A page the export lacks is saved with no inlinks, as `link_features` reads it.
+    assert dataclasses.replace(back, links=rows.links) == rows
+    assert back.links == {u: (3, 1) if u == PAGES["9"] else (0, 0) for u in PAGES.values()}
+    assert list(back.tokens) == ["alpha", "nothing"]
+    name = _save(tmp_path / "ltr")
+    assert ltr.rerank(cfg, name, back)[0] == ltr.rerank(cfg, name, rows)[0]
+    assert back.only(["alpha"]).tokens == {"alpha": ["alpha"]} and back.fits(INDEX, ["alpha"])
+    assert not back.fits("isel-text-2", ["alpha"]) and not back.fits(INDEX, ["beta"])
+
+
+def test_a_bundle_of_other_candidates_cannot_rank_the_rows(world, tmp_path):
+    cfg, client = world
+    rows = ltr.collect(cfg, client, RECIPE, INDEX, ["alpha"], CREATED, wait_for_links=True)
+    other = _save(tmp_path / "ltr", recipe=dataclasses.replace(RECIPE, pool_k=100))
+    with pytest.raises(LtrError, match="other candidates"):
+        ltr.rerank(cfg, other, rows)
+    # Scoring settings may differ: they do not change the candidates.
+    same = _save(tmp_path / "ltr", recipe=dataclasses.replace(RECIPE, host_cap=9, lang_top=5))
+    assert ltr.rerank(cfg, same, rows)[0]["alpha"] == [BIG, "8", "7", "9"]
 
 
 def test_a_batch_far_from_the_training_data_is_refused(world, tmp_path):
     cfg, client = world
     x = np.random.default_rng(0).normal(0, 1, (100, len(ltr.FEATURES)))
     with pytest.raises(LtrError, match=r"moved by .* sd from the training data"):
-        ltr.rerank(cfg, client, _save(tmp_path / "ltr", x=x), INDEX, ["alpha"])
+        _rerank(cfg, client, _save(tmp_path / "ltr", x=x), ["alpha"])
 
 
 def test_a_nan_feature_is_drift(tmp_path):
     bundle = ltr.load_bundle(tmp_path, _save(tmp_path))
     x = np.zeros((3, len(ltr.FEATURES)))
-    assert ltr.check_drift(bundle, x, 0.5)["sd"] == 0.0
+    def drift(x):
+        return ltr.check_drift(bundle.features, bundle.mean, bundle.sd, x.mean(axis=0), 0.5)
+
+    assert drift(x)["sd"] == 0.0
     x[1, 4] = np.nan
     with pytest.raises(LtrError, match=ltr.FEATURES[4]):
-        ltr.check_drift(bundle, x, 0.5)
+        drift(x)
 
 
 def test_no_candidates_for_the_whole_batch_is_an_error(world, tmp_path):
     cfg, client = world
     with pytest.raises(LtrError, match="no candidates for any of 1 keywords"):
-        ltr.rerank(cfg, client, _save(tmp_path / "ltr"), INDEX, ["nothing"])
+        _rerank(cfg, client, _save(tmp_path / "ltr"), ["nothing"])
 
 
 def test_a_bundle_name_pins_every_file(tmp_path):
     name = _save(tmp_path)
+    assert _save(tmp_path) == name           # the same training again: the same bundle
     loaded = ltr.load_bundle(tmp_path, name)
     assert loaded.recipe == RECIPE and loaded.features == ltr.FEATURES
-    assert len(loaded.boosters) == 2
+    assert len(loaded.boosters) == 2 and loaded.notes == {"kind": "test"}
     for file in ("model-1.txt", ltr.HISTORY, ltr.META):
         path = tmp_path / name / file
         data = path.read_bytes()
@@ -300,6 +378,37 @@ def test_a_bundle_name_pins_every_file(tmp_path):
             ltr.load_bundle(tmp_path, name)
         path.write_bytes(data)
     ltr.load_bundle(tmp_path, name)
+
+
+def test_a_bundle_appears_whole_or_not_at_all(tmp_path, monkeypatch):
+    real = os.rename
+
+    def crash(src, dst):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "rename", crash)
+    with pytest.raises(OSError):
+        _save(tmp_path)
+    assert [p.name for p in tmp_path.iterdir()] == [p.name for p in tmp_path.glob(".*.tmp")]
+    # The next save replaces what the crash left.
+    monkeypatch.setattr(os, "rename", real)
+    name = _save(tmp_path)
+    assert [p.name for p in tmp_path.iterdir()] == [name]
+    ltr.load_bundle(tmp_path, name)
+
+
+def test_the_recipe_comes_from_the_first_bundle_that_can_be_read(tmp_path):
+    cfg = small_cfg(tmp_path)
+    root = cfg.work_dir / ltr.LTR_DIR
+    first = _save(root)
+    second = _save(root, recipe=dataclasses.replace(RECIPE, history_batch=22))
+    cfg = replace(cfg, "ltr", bundles=[first, second])
+    assert ltr.candidate_recipe(cfg) == RECIPE
+    (root / first / ltr.META).write_text("{}")
+    assert ltr.candidate_recipe(cfg).history_batch == 22
+    (root / second / "model-0.txt").unlink()
+    with pytest.raises(LtrError, match=f"{first}: LtrError; {second}: LtrError"):
+        ltr.candidate_recipe(cfg)
 
 
 def test_a_bundle_with_a_feature_this_code_lacks_is_refused(tmp_path, monkeypatch):
